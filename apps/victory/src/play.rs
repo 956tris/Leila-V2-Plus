@@ -98,7 +98,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Project Lila: the title's own ray tracing stays off (VICTORY_BVH_BUILDER, on in
+    // Project Leila: the title's own ray tracing stays off (VICTORY_BVH_BUILDER, on in
     // the ray-tracing build): too slow for the cards Leila is for.
     // A draw that finds no free dynamic descriptor slot waits for the next landing without the
     // submission lock (host.rs `wait_for_slots`). With ray tracing on, at 9,000 to 12,000 draws a

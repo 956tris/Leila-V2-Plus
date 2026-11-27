@@ -11,7 +11,7 @@
 //! the flag's path taken always. A true hang then stays a hang (close the
 //! window) instead of a crash report.
 //!
-//! Project Lila, from its patch 0003 on Kelvaroq.
+//! Project Leila, from its patch 0003 on Kelvaroq.
 
 /// A flag test of the watchdog's loop: its offset and its bytes (compared
 /// before anything is written).

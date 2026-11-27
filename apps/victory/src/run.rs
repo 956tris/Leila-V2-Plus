@@ -330,7 +330,7 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
-    // Project Lila: the title's hang watchdog left without effect
+    // Project Leila: the title's hang watchdog left without effect
     // (VICTORY_TITLE_WATCHDOG=0): at a few frames a second it ends missions.
     #[cfg(windows)]
     if execute && victory_loader::watchdog::off() {
