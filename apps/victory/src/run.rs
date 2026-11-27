@@ -330,6 +330,15 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Project Lila: the title's hang watchdog left without effect
+    // (VICTORY_TITLE_WATCHDOG=0): at a few frames a second it ends missions.
+    #[cfg(windows)]
+    if execute && victory_loader::watchdog::off() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { victory_loader::watchdog::apply(image.base(), size) };
+        println!("title watchdog: off ({done} of {} sites patched)", victory_loader::watchdog::SITES.len());
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
