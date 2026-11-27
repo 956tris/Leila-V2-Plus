@@ -98,6 +98,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    // Project Lila: the title's own ray tracing stays off (VICTORY_BVH_BUILDER, on in
+    // the ray-tracing build): too slow for the cards Leila is for.
+    // A draw that finds no free dynamic descriptor slot waits for the next landing without the
+    // submission lock (host.rs `wait_for_slots`). With ray tracing on, at 9,000 to 12,000 draws a
+    // frame, the submitting thread stood about 48 ms a frame at that lock; about 13 ms with it off.
+    ("VICTORY_DYNAMIC_WAIT", "1"),
+    // The water's tiled light runs (it is left out on 32-lane hosts otherwise, make.rs).
+    ("VICTORY_WATER_LIGHT", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
