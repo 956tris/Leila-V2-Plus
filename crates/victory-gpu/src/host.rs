@@ -16692,13 +16692,15 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
+        if self.caption.is_none() {
+            return;
+        }
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!("Leila | {fps:.0} fps | {ms:.1} ms/frame | {draws:.0} draws/frame"),
+            per => format!("Leila | {fps:.0} fps (frame gen {:.0} fps) | {ms:.1} ms/frame | {draws:.0} draws/frame", fps * f64::from(per)),
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -18634,6 +18636,17 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+fn leila_icon() -> HICON {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(path) = std::env::current_exe().ok().map(|p| p.with_file_name("leila.ico")).filter(|p| p.is_file()) else {
+        return HICON::default();
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE) }
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("VIctory");
     // SAFETY: registers our class once and creates a window of it.
@@ -18645,6 +18658,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: leila_icon(),
+            hIconSm: leila_icon(),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -18667,7 +18682,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             ex,
             CLASS,
-            w!("VIctory"),
+            w!("Leila"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             at,
             at,
