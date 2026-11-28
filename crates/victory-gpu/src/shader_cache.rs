@@ -83,6 +83,9 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_BOUNDS",
             "VICTORY_WAVE_PAIRS",
             "VICTORY_WAVE_PAIRS_FP32",
+            "VICTORY_SCALAR_MINMAX_SCC",
+            "VICTORY_NULL_VIEW_SIZE",
+            "VICTORY_HDR_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

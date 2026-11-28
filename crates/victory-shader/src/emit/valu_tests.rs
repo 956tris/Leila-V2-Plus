@@ -262,6 +262,31 @@ fn run_cases_on(
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
 }
 
+/// Leila: s_min/s_max set SCC when the first source wins.
+#[test]
+fn scalar_min_max_set_scc_when_the_first_source_wins() {
+    // Expected flags in signed-min, unsigned-min, signed-max, unsigned-max order.
+    let cases = [
+        ([0, 5, 0, 0], [1, 1, 0, 0]),
+        ([5, 0, 0, 0], [0, 0, 1, 1]),
+        ([7, 7, 0, 0], [0, 0, 0, 0]),
+        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
+        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
+        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x06..=0x09).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
@@ -473,6 +498,29 @@ fn normalized_codes_truncate_back_to_themselves() {
             assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
         });
     }
+}
+
+/// Leila: `v_mad_legacy_f32` reads its sources flushed, as RDNA 2 runs
+/// it, so a subnormal factor is a zero and the product +0 whatever the
+/// other factor is - an infinity or a NaN too. On the PC a subnormal times
+/// infinity was infinity, which the colour scrub turned into a black pixel.
+#[test]
+fn mad_legacy_takes_a_subnormal_factor_as_a_zero() {
+    let shader = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let tiny = f32::from_bits(1);
+    let cases: [([f32; 3], f32); 6] = [
+        ([tiny, f32::INFINITY, 2.0], 2.0),
+        ([-tiny, f32::NAN, 2.0], 2.0),
+        ([f32::INFINITY, tiny, -1.0], -1.0),
+        ([0.0, f32::INFINITY, 0.5], 0.5),
+        ([3.0, 4.0, 1.0], 13.0),
+        ([-1.5, 2.0, 0.25], -2.75),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|([a, b, c], _)| [a.to_bits(), b.to_bits(), c.to_bits(), 0]).collect();
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        let (sources, want) = cases[i];
+        assert_eq!(f32::from_bits(got), want, "{backend}: mad_legacy{sources:?}");
+    });
 }
 
 #[test]
