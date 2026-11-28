@@ -279,9 +279,9 @@ thread_local! {
 /// run, the image was smooth). Every loaded pipeline with static samplers
 /// may read through another one's: other filters, address modes, levels
 /// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
+/// Those whose samplers were all made when the device was, in the list's
+/// order (`samplers::primed`), are kept in the library again: their places
+/// are then the same in every process. The rest are compiled every run.
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
     StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
 }

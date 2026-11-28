@@ -94,8 +94,59 @@ pub(crate) fn order() -> Vec<u8> {
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
         let made = sync(device, &[]);
+        let at_start = MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.known.clone()).unwrap_or_default();
+        let _ = AT_START.set(at_start);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+/// The samplers [`prime`] made: the list as it was when the device was made,
+/// before anything else had a static sampler. Their places in the driver's
+/// table are their lines in the list, in this process and in every other
+/// that primed with the same lines. (A sampler added later lands after
+/// whatever the layer's own passes made meanwhile, which differs between a
+/// run and `victory warm`: not counted.)
+static AT_START: OnceLock<HashSet<Words>> = OnceLock::new();
+
+/// Whether every one of `samplers` was made by [`prime`], so a pipeline
+/// with these may be stored in the pipeline library and loaded by another
+/// process (`library::with_static_samplers`). Off with
+/// `VICTORY_LIBRARY_PRIMED=0` (pipelines with static samplers never in the
+/// library, as before).
+///
+/// Measured on an RTX 2060 SUPER, driver 617.42 (`lut3d_probe`, `SM66=1`): a
+/// pipeline stored after ten other static samplers and loaded in a process
+/// that made the same ten first filtered as when made in the process
+/// (0.3855 to 0.3899 along the diagonal); loaded in one that made none
+/// first, it sampled nearest (0.3750 throughout). Why it matters: in a run
+/// with the library holding none of them (Project Leila run 3), 1,463 of
+/// the 2,842 pipelines started early were compiled in the run, by workers
+/// at the lowest priority beside the title's threads: the last of them nine
+/// minutes in, with 74 to 319 draws a frame dropped until then.
+pub(crate) fn primed(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !on() || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_PRIMED").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let Some(at_start) = AT_START.get() else { return false };
+    samplers.iter().all(|s| at_start.contains(&desc_words(s)))
+}
+
+/// [`words`] of a sampler as the host was given it (its filter already the
+/// host's).
+fn desc_words(s: &D3D12_STATIC_SAMPLER_DESC) -> Words {
+    [
+        s.Filter.0 as u32,
+        s.AddressU.0 as u32,
+        s.AddressV.0 as u32,
+        s.AddressW.0 as u32,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.ComparisonFunc.0 as u32,
+        s.BorderColor.0 as u32,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    ]
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -283,5 +334,31 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    /// A sampler as the host is given it has the words of its line: what
+    /// [`primed`] compares is what the list holds.
+    #[test]
+    fn a_host_sampler_has_the_words_of_its_line() {
+        // (The console's four words: clamp in all three, a linear filter.)
+        let s = StaticSampler::from_words([0x0000_0492, 0x0000_0000, 0x0550_0000, 0x0000_0000]);
+        let w = words(&s, true);
+        let d = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(w[0] as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
+            MipLODBias: f32::from_bits(w[4]),
+            MaxAnisotropy: w[5],
+            ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
+            MinLOD: f32::from_bits(w[8]),
+            MaxLOD: f32::from_bits(w[9]),
+            ShaderRegister: 3,
+            RegisterSpace: 1,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        assert_eq!(desc_words(&d), w);
+        assert_eq!(parse(&line(&desc_words(&d))), Some(w));
     }
 }
