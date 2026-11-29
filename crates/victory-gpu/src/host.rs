@@ -9394,17 +9394,43 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Those known to copy nothing are left out before the write watch is
+        // asked ahead, so their ranges are not asked about. A few are looked at
+        // here; very many on all threads (Leila: they were looked at beside the
+        // others, after the asking, which then took in every one of their
+        // ranges: 6,516 of a frame's 7,593 refreshes copied nothing, RTX 2060
+        // SUPER, 2026-11-29).
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
+        let all = spans.len();
+        if all <= FEW {
             let journal = crate::watch::read_journal();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else {
+            use std::sync::atomic::AtomicBool;
+            let shared = std::sync::Arc::new(std::mem::take(&mut spans));
+            let nothing: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..all).map(|_| AtomicBool::new(false)).collect());
+            {
+                let (shared, nothing) = (shared.clone(), nothing.clone());
+                crate::shadow::wide_chunks(all, 64, move |range| {
+                    let journal = crate::watch::read_journal();
+                    for i in range {
+                        let (shadow, from, to) = &shared[i];
+                        if shadow.nothing_new_with(&journal, *from, *to - *from) {
+                            nothing[i].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            spans = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|s| (*s).clone());
+            let mut at = 0;
+            spans.retain(|_| {
+                let keep = !nothing[at].load(Ordering::Relaxed);
+                at += 1;
+                keep
+            });
         }
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -9418,10 +9444,6 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
             Self::update(shadow, *from, *to);
         });
         if ahead {
