@@ -13881,9 +13881,11 @@ impl<'a> Lower<'a> {
     /// renders light into R9G9B9E5 targets, which clamp at 65408 on the console; the host has
     /// no such target and gives it a 16-bit float one, where a value past 65504 is stored as
     /// infinity. The title's tonemap makes black of an infinity: the black sun, and black
-    /// glitter on water and bright sky. A NaN becomes the maximum here (an HDR value that
-    /// overflowed is the brightest thing, not the darkest). The view's format is not known to
-    /// the translation, so every float colour output is held, a 32-bit float target's too.
+    /// glitter on water and bright sky. A NaN is written as it is, as before this clamp: this
+    /// translator has no scrub that zeroes NaNs first, and held at the maximum a NaN in a pass
+    /// the title averages for its exposure darkened the whole picture (cutscenes black,
+    /// 2026-11-29). The view's format is not known to the translation, so every float colour
+    /// output is held, a 32-bit float target's too.
     fn clamp_hdr(&mut self, f: V) -> V {
         if !hdr_clamp() {
             return f;
@@ -13894,7 +13896,7 @@ impl<'a> Lower<'a> {
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        self.s.m.select(c, nan, f, hi)
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
