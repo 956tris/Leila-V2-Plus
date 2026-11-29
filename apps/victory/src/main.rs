@@ -492,7 +492,12 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            // Leila: only the pipelines earlier runs drew with while loading (early-pipelines.txt). The
+            // title creates every pipeline it has while it loads, so the list of all of them held 83,557
+            // after one six-minute run on an RTX 2060 SUPER, some hours of driver compiles at 3 to 5 a
+            // second; the rest are made as the title first meets them. VICTORY_PRELOAD_ALL=1: all of them.
+            let all = std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1");
+            warm::run(jobs, None, false, !all, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]
