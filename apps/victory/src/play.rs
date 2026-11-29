@@ -151,7 +151,7 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+pub(crate) const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];

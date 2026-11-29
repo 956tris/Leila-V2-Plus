@@ -255,6 +255,21 @@ pub fn run(
     {
         println!("saves          {line}");
     }
+    // Leila: mouse and keyboard as a launcher turns it on (`VICTORY_MNK=1`, and
+    // `VICTORY_MNK_BINDINGS` naming the bindings' file): the file is written with the
+    // default bindings the first time, as `victory play` writes its own.
+    if std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
+        && let Some(file) = std::env::var_os("VICTORY_MNK_BINDINGS").map(std::path::PathBuf::from)
+        && !file.is_file()
+    {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::write(&file, crate::play::MNK_BINDINGS) {
+            Ok(()) => println!("mouse/keyboard default bindings written to {}", file.display()),
+            Err(e) => println!("mouse/keyboard: could not write {}: {e}", file.display()),
+        }
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
