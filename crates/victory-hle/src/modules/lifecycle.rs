@@ -9,6 +9,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -353,6 +354,27 @@ fn hook(hwnd: HWND) {
             fullscreen(hwnd);
             english_input();
             capture_mouse(hwnd, true);
+            leila_icon(hwnd);
+        }
+    }
+}
+
+/// Leila: the game window's icon (the taskbar's and the title bar's), from `leila.ico` beside the
+/// engine when it is there; the game's own window class has none.
+fn leila_icon(hwnd: HWND) {
+    let Some(path) = std::env::current_exe().ok().map(|p| p.with_file_name("leila.ico")).filter(|p| p.is_file()) else {
+        return;
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    for (which, size) in [(wm::ICON_BIG, 0), (wm::ICON_SMALL, 16)] {
+        // SAFETY: an icon read from a file of ours, given to a window of the title's that this thread
+        // just created; the window keeps it for its life.
+        unsafe {
+            let flags = wm::LR_LOADFROMFILE | if size == 0 { wm::LR_DEFAULTSIZE } else { 0 };
+            let icon = wm::LoadImageW(std::ptr::null_mut(), wide.as_ptr(), wm::IMAGE_ICON, size, size, flags);
+            if !icon.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, which as usize, icon as isize);
+            }
         }
     }
 }
