@@ -369,7 +369,7 @@ extern "system" fn window_proc(
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // F1 open: the arrow, for the mouse is free then.
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        let menu = victory_gpu::menu_open();
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };

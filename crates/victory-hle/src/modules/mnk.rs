@@ -224,7 +224,7 @@ pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
     // F1 open: the mouse is left free and no key reaches the game.
-    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+    if victory_gpu::menu_open() {
         *m = Mouse::default();
         return Some(PadState::default());
     }
