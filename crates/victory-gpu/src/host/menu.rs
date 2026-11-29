@@ -315,7 +315,7 @@ fn live(item: &Item) -> bool {
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
 /// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
-fn fps_line_on() -> &'static AtomicBool {
+pub(super) fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
 }

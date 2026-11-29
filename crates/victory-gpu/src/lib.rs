@@ -120,7 +120,7 @@ mod texback;
 pub use host::on_failure;
 /// Leila's mod menu: what the engine lends it.
 #[cfg(windows)]
-pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, provide as provide_leila_actions};
+pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaStatus, provide as provide_leila_actions};
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

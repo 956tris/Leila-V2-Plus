@@ -347,7 +347,7 @@ pub fn run(
         match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
             Ok(said) => {
                 println!("leila menu: {said}; F4 opens it");
-                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last });
+                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last, status: leila_status });
             }
             Err(why) => println!("leila menu: off: {why}"),
         }
@@ -808,15 +808,24 @@ fn leila_ask(ask: victory_hle::LeilaAsk) {
     use victory_loader::leila_actions::{Action, ask as queue};
     queue(match ask {
         A::Heal => Action::Heal,
-        A::WantedUp => Action::WantedUp,
-        A::WantedDown => Action::WantedDown,
         A::ClearWanted => Action::ClearWanted,
+        A::SetWanted(level) => Action::SetWanted(level),
         A::NeverWanted(on) => Action::NeverWanted(on),
         A::Vehicle(n) => Action::Vehicle(n),
-        A::HourForward => Action::HourForward,
-        A::HourBack => Action::HourBack,
+        A::SetTime(hour, minute) => Action::SetTime(hour, minute),
         A::ClockPaused(on) => Action::ClockPaused(on),
-        A::WeatherNext => Action::WeatherNext,
+        A::Weather(i) => Action::Weather(i),
+        A::WeatherFreeze => Action::WeatherFreeze,
         A::WeatherFree => Action::WeatherFree,
+        A::SavePosition => Action::SavePosition,
+        A::TeleportSaved => Action::TeleportSaved,
+        A::TeleportForward(m) => Action::TeleportForward(m),
     });
+}
+
+/// Leila's mod menu: what the game shows it, as last read on the game's thread.
+#[cfg(windows)]
+fn leila_status() -> victory_hle::LeilaStatus {
+    let i = victory_loader::leila_actions::info();
+    victory_hle::LeilaStatus { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
 }
