@@ -39,6 +39,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod save_capture;
+#[cfg(windows)]
 pub mod save_probe;
 pub mod watchdog;
 #[cfg(windows)]

@@ -490,6 +490,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
     }
+    // Leila: the save capture's breakpoints (VICTORY_SAVE_CAPTURE), moved past.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
+        && crate::save_capture::hit(unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // Leila: the save probe's breakpoint (VICTORY_SAVE_PROBE=1), logged and moved past.
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT

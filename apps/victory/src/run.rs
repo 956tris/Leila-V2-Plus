@@ -339,6 +339,15 @@ pub fn run(
         let done = unsafe { victory_loader::watchdog::apply(image.base(), size) };
         println!("title watchdog: off ({done} of {} sites patched)", victory_loader::watchdog::SITES.len());
     }
+    // Leila: story saves written out as JSON as they are loaded and saved (VICTORY_SAVE_CAPTURE),
+    // unless the diagnostics probe, which sets the same breakpoints, is on.
+    #[cfg(windows)]
+    if execute && victory_loader::save_capture::folder().is_some() && !victory_loader::save_probe::on() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let set = unsafe { victory_loader::save_capture::apply(image.base(), size) };
+        println!("save capture: {}", if set { "on" } else { "off (not this build of the title)" });
+    }
     // Leila, diagnostics: the title's cipher setups logged (VICTORY_SAVE_PROBE=1).
     #[cfg(windows)]
     if execute && victory_loader::save_probe::on() {
