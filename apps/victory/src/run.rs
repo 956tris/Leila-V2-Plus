@@ -339,6 +339,14 @@ pub fn run(
         let done = unsafe { victory_loader::watchdog::apply(image.base(), size) };
         println!("title watchdog: off ({done} of {} sites patched)", victory_loader::watchdog::SITES.len());
     }
+    // Leila, diagnostics: the title's cipher setups logged (VICTORY_SAVE_PROBE=1).
+    #[cfg(windows)]
+    if execute && victory_loader::save_probe::on() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let set = unsafe { victory_loader::save_probe::apply(image.base(), size) };
+        println!("save probe: {}", if set { "set" } else { "not set" });
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

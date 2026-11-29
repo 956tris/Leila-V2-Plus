@@ -829,7 +829,29 @@ extern "system" fn read_blobs(
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    probe_read(out, blobs.len());
     put(count, blobs.len() as u32)
+}
+
+/// Leila, diagnostics: the blobs just laid out at `out` (`count` of them), each given to the save
+/// probe (`VICTORY_SAVE_PROBE=1`), which guards their data to log what reads it first.
+fn probe_read(out: *mut u8, count: usize) {
+    #[cfg(windows)]
+    if victory_loader::save_probe::on() {
+        for i in 0..count {
+            // SAFETY: the blob array just written at `out`, with its name and data pointers.
+            unsafe {
+                let e = out.add(i * BLOB);
+                let name_at = e.cast::<usize>().read_unaligned();
+                let len = e.add(8).cast::<u32>().read_unaligned() as usize;
+                let data_at = e.add(16).cast::<usize>().read_unaligned();
+                let name = std::ffi::CStr::from_ptr(name_at as *const c_char).to_string_lossy().into_owned();
+                victory_loader::save_probe::guard(&name, data_at, len);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (out, count);
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -880,6 +902,7 @@ extern "system" fn read_result(
             }
         }
     }
+    probe_read(out, blobs);
     put(count, blobs as u32)
 }
 
