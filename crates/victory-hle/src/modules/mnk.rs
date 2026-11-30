@@ -435,8 +435,8 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
-    // F1 open or window being dragged/resized: leave the cursor free.
-    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) || crate::modules::lifecycle::mouse_dragging() {
+    // F1 (or the mod menu) open or window being dragged/resized: leave the cursor free.
+    if victory_gpu::menu_open() || crate::modules::lifecycle::mouse_dragging() {
         *m = Mouse::default();
         *wheel() = Wheel::default();
         return Some(PadState::default());

@@ -47,6 +47,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod leila_actions;
 #[cfg(windows)]
 pub mod save_capture;
 #[cfg(windows)]

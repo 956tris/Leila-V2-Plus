@@ -3702,7 +3702,7 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::menu_open();
             let delta = crate::modules::lifecycle::captured_mouse_delta(menu_open)?;
             let buttons = if menu_open {
                 0
@@ -3970,7 +3970,7 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
             if matches!(controls(), Controls::Gamepad | Controls::DualSense)
-                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::menu_open()
             {
                 return Vec::new();
             }

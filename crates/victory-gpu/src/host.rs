@@ -7487,6 +7487,7 @@ mod lazy;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
+pub(crate) mod leila;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
@@ -15960,6 +15961,8 @@ struct Presenter {
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// Leila's mod menu (F4; `VICTORY_LEILA_MENU=1`).
+    leila: leila::Leila,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -17209,6 +17212,7 @@ impl Host {
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            p.leila.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -17323,6 +17327,7 @@ impl Host {
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
             p.menu.frame();
+            p.leila.frame();
             p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -17498,6 +17503,7 @@ impl Host {
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
+                leila: leila::Leila::new(),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

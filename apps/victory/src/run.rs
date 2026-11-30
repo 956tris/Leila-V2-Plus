@@ -751,6 +751,19 @@ pub fn run(
             }
         }
     }
+    // Leila's mod menu (VICTORY_LEILA_MENU=1): the game's own actions found and its cheat update
+    // hooked, the menu lent a way to queue them for the game's thread.
+    #[cfg(windows)]
+    if execute && victory_loader::leila_actions::wanted() {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
+            Ok(said) => {
+                println!("leila menu: {said}; F4 opens it");
+                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last });
+            }
+            Err(why) => println!("leila menu: off: {why}"),
+        }
+    }
     // Leila: story saves written out as JSON as they are loaded and saved (VICTORY_SAVE_CAPTURE),
     // unless the diagnostics probe, which sets the same breakpoints, is on.
     #[cfg(windows)]
@@ -2122,4 +2135,24 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// Leila's mod menu: what it asks, handed to the game's thread.
+#[cfg(windows)]
+fn leila_ask(ask: victory_hle::LeilaAsk) {
+    use victory_hle::LeilaAsk as A;
+    use victory_loader::leila_actions::{Action, ask as queue};
+    queue(match ask {
+        A::Heal => Action::Heal,
+        A::WantedUp => Action::WantedUp,
+        A::WantedDown => Action::WantedDown,
+        A::ClearWanted => Action::ClearWanted,
+        A::NeverWanted(on) => Action::NeverWanted(on),
+        A::Vehicle(n) => Action::Vehicle(n),
+        A::HourForward => Action::HourForward,
+        A::HourBack => Action::HourBack,
+        A::ClockPaused(on) => Action::ClockPaused(on),
+        A::WeatherNext => Action::WeatherNext,
+        A::WeatherFree => Action::WeatherFree,
+    });
 }
