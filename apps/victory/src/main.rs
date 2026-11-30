@@ -717,6 +717,10 @@ fn main() -> Result<()> {
             play::explain_preload();
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
+            // Leila: VICTORY_PRELOAD_ALL=1 is --all (the title creates every pipeline it has while
+            // it loads, so the list of all of them held 83,557 after one six-minute run: some hours
+            // of driver compiles on every preload; the rest are made as the title first meets them).
+            let all = all || std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1");
             let used = preload_used(used, all, recorded);
             println!(
                 "Pipeline warm-up: {}",
