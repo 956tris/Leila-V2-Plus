@@ -389,7 +389,8 @@ pub fn init(asked: &Asked) -> Available {
     // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
     // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
     // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran).
-    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss;
+    let pc_fsr = std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1");
+    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss && !pc_fsr;
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"

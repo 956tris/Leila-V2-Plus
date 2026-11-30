@@ -118,9 +118,10 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most 256 MiB of spare send buffers is kept (PR #3994), saving system RAM
+/// while avoiding churn on steady frames.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    256 << 20
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -161,12 +162,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+            evicted.push(spare.remove(0).buffer);
+        }
     }
+    super::drop_resources_aside(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,

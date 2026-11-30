@@ -70,22 +70,31 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 }
 
 /// The priority our own threads that a frame waits for, and those they share
-/// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
-/// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
-fn helper_priority() -> Option<i32> {
-    static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *PRIORITY.get_or_init(|| {
-        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
-    })
+/// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>` from -2 to 2, or
+/// `"on"` to raise only submit/relay/landing helpers while keeping the 8 list
+/// translators at normal priority).
+fn helper_priority(from: u32) -> Option<i32> {
+    enum Mode {
+        None,
+        HelpersOnly,
+        Fixed(i32),
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| match std::env::var("VICTORY_HELPER_PRIORITY").ok() {
+        Some(v) if v.trim().eq_ignore_ascii_case("on") => Mode::HelpersOnly,
+        Some(v) => v.trim().parse::<i32>().map_or(Mode::None, |p| Mode::Fixed(p.clamp(-2, 2))),
+        None => Mode::None,
+    });
+    match mode {
+        Mode::None => None,
+        Mode::HelpersOnly => (from <= 2).then_some(1),
+        Mode::Fixed(p) => Some(*p),
+    }
 }
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    if let Some(priority) = helper_priority(from) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");

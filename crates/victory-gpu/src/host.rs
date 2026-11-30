@@ -602,7 +602,53 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if let Some(aside) = bury_aside() {
+        if let Err(e) = aside.send(done) {
+            drop(e.0);
+        }
+    } else {
+        drop(done);
+    }
+}
+
+/// Drops finished retired objects on a background `"victory-bury"` thread
+/// (`VICTORY_BURY_ASIDE=1`), preventing COM release storms from blocking the
+/// relay or submitting thread.
+fn bury_aside() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    static SENDER: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    while let Ok(batch) = rx.recv() {
+                        drop(batch);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Drops send-staging resources off the submitting thread when `VICTORY_BURY_ASIDE=1`.
+pub(super) fn drop_resources_aside(resources: Vec<ID3D12Resource>) {
+    if resources.is_empty() {
+        return;
+    }
+    if let Some(aside) = bury_aside() {
+        let batch: Vec<(u64, Retired)> = resources.into_iter().map(|r| (0, Retired::Resource(r))).collect();
+        if let Err(e) = aside.send(batch) {
+            drop(e.0);
+        }
+    } else {
+        drop(resources);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

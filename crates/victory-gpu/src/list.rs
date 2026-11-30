@@ -904,6 +904,11 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+fn uav_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UAV_FOLD").as_deref() == Ok("1"))
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -921,9 +926,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        let has_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+        if uav_fold() && (on_buffers || has_global_uav) {
+            host.retain(|b| b.kind != 2);
+            host.push(UAV_BARRIER);
+            #[cfg(feature = "diagnostics")]
+            if on_buffers {
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+        } else if on_buffers {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
