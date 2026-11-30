@@ -38,7 +38,7 @@ pub use victory_gpu::frame::decline_coupled_interval;
 pub use victory_gpu::frame_phase;
 /// Leila's mod menu: what the engine lends it.
 #[cfg(windows)]
-pub use victory_gpu::{LeilaActions, LeilaAsk, provide_leila_actions};
+pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, provide_leila_actions};
 pub use victory_gpu::frames_begun;
 #[cfg(windows)]
 pub use victory_gpu::cpu_mirror_files;

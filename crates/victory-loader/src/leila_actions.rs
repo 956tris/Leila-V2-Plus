@@ -436,6 +436,45 @@ pub enum Action {
     /// The next weather type of the title's table, kept until let go.
     WeatherNext,
     WeatherFree,
+    /// The wanted level set to this (0 to 5).
+    SetWanted(i32),
+    /// The time of day set to this hour and minute.
+    SetTime(i32, i32),
+    /// The weather type of this name ([`WEATHER_NAMES`]), kept until let go.
+    Weather(usize),
+    /// The weather kept as it is now.
+    WeatherFreeze,
+    /// Where the player stands, kept for [`Action::TeleportSaved`].
+    SavePosition,
+    /// The player put back where [`Action::SavePosition`] was asked (written for some frames).
+    TeleportSaved,
+    /// The player put this many metres ahead.
+    TeleportForward(i32),
+}
+
+/// The weather names the menu offers, as the title's table holds their hashes (GTA's names).
+pub const WEATHER_NAMES: [&str; 9] = ["EXTRASUNNY", "CLEAR", "CLOUDS", "OVERCAST", "FOGGY", "RAIN", "THUNDER", "SMOG", "WINDY"];
+
+/// Jenkins one-at-a-time of the lower-cased name: the title's hash of names.
+pub fn joaat(name: &str) -> u32 {
+    let mut h = 0u32;
+    for c in name.to_ascii_lowercase().bytes() {
+        h = h.wrapping_add(u32::from(c));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// What the menu shows of the game, read on the game's thread about twice a second.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    pub position: Option<[f32; 3]>,
+    pub clock: Option<(i32, i32)>,
+    pub weather: Option<String>,
+    pub wanted: Option<i32>,
 }
 
 /// The title's deferred call takes four words: what the function is given, the function, how its
@@ -464,9 +503,44 @@ static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static NEVER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INFO: std::sync::Mutex<Option<Info>> = std::sync::Mutex::new(None);
+static SAVED: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+/// A position written over the player's for this many more frames.
+static WARP: std::sync::Mutex<Option<([f32; 3], u32)>> = std::sync::Mutex::new(None);
+/// Frames a teleport's position is written for.
+const WARP_FRAMES: u32 = 20;
 
 const CHEAT_HEALTH: u32 = 2;
 const CHEAT_VEHICLES: u32 = 7;
+
+/// The models of the game's nine vehicle cheats (7 to 15), as their handlers ask for them.
+const VEHICLE_MODELS: [u64; 9] = [
+    0x1d27_91ce_e56c_976b,
+    0x3b9b_283a_5603_d341,
+    0x4e86_41a5_68ee_2d15,
+    0x71c4_65a1_4056_5342,
+    0xc39f_87f8_ecbd_a3fb,
+    0x1d27_91ce_e56c_976b,
+    0x76e8_a9ba_e0c0_7d92,
+    0x53b4_cee6_bf57_a0ac,
+    0x10d3_23d5_55ac_74db,
+];
+
+/// The game's functions a vehicle cheat uses to have its model loaded, on game_scarlett_master.exe
+/// 1.0.2.1, with their first bytes (checked before use): a model's index by its name's hash, a request
+/// that loads it (a handle), whether that request's model is loaded, and the request let go. A vehicle
+/// cheat asks for its model and lets the request go at once when the model is not loaded yet, so on a
+/// PC, where models stream in slower than on the console, it spawned nothing; the menu holds its own
+/// request until the model is in and runs the cheat then.
+const MODEL_LOOKUP: (usize, [u8; 7]) = (0x00b_f810, [0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9]);
+const MODEL_REQUEST: (usize, [u8; 9]) = (0x3b2_5440, [0x56, 0x48, 0x83, 0xec, 0x60, 0x89, 0x54, 0x24, 0x48]);
+const MODEL_LOADED: (usize, [u8; 8]) = (0x51e_7ff0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]);
+const MODEL_RELEASE: (usize, [u8; 8]) = (0x52d_56f0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x01]);
+/// Frames a vehicle's model is waited for (about ten seconds).
+const VEHICLE_WAIT: u32 = 300;
+
+/// A vehicle asked for whose model is loading: the cheat, the request's handle, frames left.
+static LOADING: std::sync::Mutex<Option<(u32, [u8; 16], u32)>> = std::sync::Mutex::new(None);
 
 /// Bytes of our own process, read through the system, which fails instead of faulting.
 #[cfg(windows)]
@@ -517,6 +591,64 @@ impl Game {
         ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s)).then_some((h, m, s))
     }
 
+    /// Three floats at `address`, when they are a place in a world.
+    fn vector(address: usize) -> Option<[f32; 3]> {
+        let v = [0, 1, 2].map(|i| read_u32(address + i * 4).map(f32::from_bits));
+        let v = [v[0]?, v[1]?, v[2]?];
+        v.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(v)
+    }
+
+    fn position(&self) -> Option<[f32; 3]> {
+        Self::vector(self.ped()? + ENTITY_POSITION_AT)
+    }
+
+    fn forward(&self) -> Option<[f32; 3]> {
+        Self::vector(self.ped()? + ENTITY_FORWARD_AT)
+    }
+
+    /// The hashes of the weather types' names, in the title's order.
+    fn weather_hashes(&self) -> Option<Vec<u32>> {
+        let count = read_u32(self.at(Site::Weather)?)? as usize;
+        let types = read_u64(self.at(Site::WeatherTypes)?)? as usize;
+        if count == 0 || count > 256 || types < 0x10000 {
+            return None;
+        }
+        (0..count).map(|i| read_u32(types + i * WEATHER_TYPE_STRIDE)).collect()
+    }
+
+    /// The weather type of index `index`, forced.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn force_weather(&self, index: u32) -> Result<String, String> {
+        let force = self.at(Site::WeatherForce).ok_or("not found in this game build")?;
+        // SAFETY: the address of the title's function, found by its pattern.
+        let force: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(force) };
+        // SAFETY: the title's own function, with a type index below its count and no flag.
+        unsafe { force(index, 0) };
+        Ok("weather set".into())
+    }
+
+    /// What the menu shows, read now.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn info(&self) -> Info {
+        let weather = (|| {
+            let hashes = self.weather_hashes()?;
+            let next = read_u32(self.at(Site::WeatherNext)?)? as usize;
+            let h = *hashes.get(next)?;
+            Some(WEATHER_NAMES.iter().find(|n| joaat(n) == h).map_or_else(|| format!("type {}", next + 1), |n| (*n).to_owned()))
+        })();
+        Info {
+            position: self.position(),
+            clock: self.clock().map(|(h, m, _)| (h, m)),
+            weather,
+            // SAFETY: forwarded from this function's contract.
+            wanted: self.ped().and_then(|ped| unsafe { self.wanted_level(ped) }),
+        }
+    }
+
     /// The number of weather types and the next one.
     fn weather(&self) -> Option<(u32, u32)> {
         let count = read_u32(self.at(Site::Weather)?)?;
@@ -536,6 +668,80 @@ impl Game {
             return None;
         }
         read_u32(state + self.sites.get(Site::WantedLevelAt)?).map(|l| l as i32)
+    }
+
+    /// A function of the game's at `rva` whose first bytes are `bytes`, or `None` on another build.
+    fn function<const N: usize>(&self, (rva, bytes): (usize, [u8; N])) -> Option<usize> {
+        let mut there = [0u8; N];
+        (rva + N <= self.size && read(self.base + rva, &mut there) && there == bytes).then_some(self.base + rva)
+    }
+
+    /// Asks for vehicle `n`'s model to be loaded and holds the request; the cheat runs once it is in.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn vehicle(&self, n: u32) -> Result<String, String> {
+        let model = *VEHICLE_MODELS.get(n as usize).ok_or("no such vehicle")?;
+        self.ped().ok_or("no player yet")?;
+        let (Some(lookup), Some(request)) = (self.function(MODEL_LOOKUP), self.function(MODEL_REQUEST)) else {
+            // Another build: the cheat as it is.
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.cheat(CHEAT_VEHICLES + n) };
+        };
+        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if loading.is_some() {
+            return Err("a vehicle is still loading".into());
+        }
+        let mut index: u32 = 0x3f_ffff;
+        // SAFETY: the game's own lookup of a model's index by its name's hash, as its cheats call it.
+        let lookup: unsafe extern "win64" fn(u64, *mut u32, u32) = unsafe { std::mem::transmute(lookup) };
+        unsafe { lookup(model, &mut index, 0) };
+        if !index & 0x3f_ffff == 0 {
+            return Err("this game build has no such vehicle".into());
+        }
+        let mut handle = [0u8; 16];
+        // SAFETY: the game's own request of a model by its index, into a handle of ours it fills.
+        let request: unsafe extern "win64" fn(*mut u8, u32) -> *mut u8 = unsafe { std::mem::transmute(request) };
+        unsafe { request(handle.as_mut_ptr(), index) };
+        *loading = Some((CHEAT_VEHICLES + n, handle, VEHICLE_WAIT));
+        Ok("vehicle loading".into())
+    }
+
+    /// Once a frame while a vehicle's model loads: the cheat run when it is in, the request let go then
+    /// or when it took too long.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn vehicle_wait(&self) {
+        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((cheat, mut handle, left)) = *loading else { return };
+        let (Some(loaded), Some(release)) = (self.function(MODEL_LOADED), self.function(MODEL_RELEASE)) else {
+            *loading = None;
+            return;
+        };
+        // SAFETY: the game's own functions, on a handle its request filled.
+        let loaded: unsafe extern "win64" fn(*mut u8) -> bool = unsafe { std::mem::transmute(loaded) };
+        let release: unsafe extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(release) };
+        let said = if unsafe { loaded(handle.as_mut_ptr()) } {
+            // SAFETY: forwarded from this function's contract; the model is in, so the cheat spawns.
+            Some(match unsafe { self.cheat(cheat) } {
+                Ok(_) => "vehicle spawned".to_owned(),
+                Err(why) => format!("not done: {why}"),
+            })
+        } else if left <= 1 {
+            Some("not done: the vehicle did not load in time".to_owned())
+        } else {
+            None
+        };
+        match said {
+            Some(said) => {
+                // SAFETY: the request is ours, let go once.
+                unsafe { release(handle.as_mut_ptr()) };
+                *loading = None;
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
+            }
+            None => *loading = Some((cheat, handle, left - 1)),
+        }
     }
 
     /// # Safety
@@ -594,7 +800,7 @@ impl Game {
         // SAFETY (each call below): forwarded from this function's contract.
         match action {
             Action::Heal => unsafe { self.cheat(CHEAT_HEALTH) },
-            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.cheat(CHEAT_VEHICLES + n) },
+            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.vehicle(n) },
             Action::Vehicle(_) => Err("no such vehicle".into()),
             Action::ClearWanted => unsafe { self.set_wanted(0) },
             Action::WantedUp | Action::WantedDown => {
@@ -626,6 +832,44 @@ impl Game {
                 unsafe { force(to, 0) };
                 Ok(format!("weather {} of {count}", to + 1))
             }
+            Action::SetWanted(level) => unsafe { self.set_wanted(level) },
+            Action::SetTime(hour, minute) => {
+                let set = self.at(Site::ClockSet).ok_or("not found in this game build")?;
+                let (hour, minute) = (hour.rem_euclid(24), minute.clamp(0, 59));
+                // SAFETY: the address of the title's function, found by its pattern.
+                let set: unsafe extern "win64" fn(i32, i32, i32) = unsafe { std::mem::transmute(set) };
+                // SAFETY: the title's own setter of the time of day, three numbers in range.
+                unsafe { set(hour, minute, 0) };
+                Ok(format!("time {hour:02}:{minute:02}"))
+            }
+            Action::Weather(name) => {
+                let wanted = joaat(WEATHER_NAMES.get(name).ok_or("no such weather")?);
+                let hashes = self.weather_hashes().ok_or("the weather does not read yet")?;
+                let index = hashes.iter().position(|h| *h == wanted).ok_or("this game has no such weather")?;
+                unsafe { self.force_weather(index as u32) }.map(|_| format!("weather {}", WEATHER_NAMES[name].to_ascii_lowercase()))
+            }
+            Action::WeatherFreeze => {
+                let (_, next) = self.weather().ok_or("the weather does not read yet")?;
+                unsafe { self.force_weather(next) }.map(|_| "weather kept as it is".into())
+            }
+            Action::SavePosition => {
+                let at = self.position().ok_or("no player yet")?;
+                *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                Ok(format!("position saved ({:.0}, {:.0}, {:.0})", at[0], at[1], at[2]))
+            }
+            Action::TeleportSaved => {
+                let to = SAVED.lock().unwrap_or_else(|e| e.into_inner()).ok_or("no position saved yet")?;
+                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
+                Ok("teleported to the saved position".into())
+            }
+            Action::TeleportForward(metres) => {
+                let (here, fwd) = (self.position().ok_or("no player yet")?, self.forward().ok_or("no player yet")?);
+                let len = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt().max(1.0e-3);
+                let d = metres as f32;
+                let to = [here[0] + fwd[0] / len * d, here[1] + fwd[1] / len * d, here[2] + 0.5];
+                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
+                Ok(format!("teleported {metres} m ahead"))
+            }
             Action::WeatherFree => {
                 let clear = self.at(Site::WeatherClear).ok_or("not found in this game build")?;
                 // SAFETY: the address of the title's function, found by its pattern.
@@ -653,6 +897,27 @@ impl Game {
             tracing::info!(?action, said, "Leila menu");
             *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
         }
+        // A vehicle whose model is loading.
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.vehicle_wait() };
+        // The menu's readout, about twice a second.
+        if FRAMES.load(Relaxed).is_multiple_of(15) {
+            // SAFETY: forwarded from this function's contract.
+            let info = unsafe { self.info() };
+            *INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        }
+        // A teleport: the position written for some frames, so the game takes it.
+        let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((to, left)) = *warp {
+            let written = self.ped().is_some_and(|ped| {
+                let at = ped + ENTITY_POSITION_AT;
+                // SAFETY: the player's ped, a live object of the game's; three floats of its position.
+                unsafe { std::ptr::copy_nonoverlapping(to.as_ptr().cast::<u8>(), at as *mut u8, 12) };
+                true
+            });
+            *warp = if left > 1 && written { Some((to, left - 1)) } else { None };
+        }
+        drop(warp);
         if NEVER_WANTED.load(Relaxed)
             && let Some(ped) = self.ped()
             // SAFETY: forwarded from this function's contract.
@@ -667,7 +932,11 @@ impl Game {
 /// Whether the title's thread has something of ours to do this frame.
 fn work_waits(frame: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    QUEUE.try_lock().is_ok_and(|q| !q.is_empty()) || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
+    QUEUE.try_lock().is_ok_and(|q| !q.is_empty())
+        || frame.is_multiple_of(15)
+        || WARP.try_lock().is_ok_and(|w| w.is_some())
+        || LOADING.try_lock().is_ok_and(|l| l.is_some())
+        || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
 }
 
 /// The title's update step calls this in place of its cheat input function.
@@ -748,6 +1017,11 @@ pub fn on() -> bool {
     GAME.get().is_some()
 }
 
+/// What the menu shows of the game, as last read.
+pub fn info() -> Info {
+    INFO.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
 /// What the last action said.
 pub fn last() -> String {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -756,6 +1030,13 @@ pub fn last() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_hash_as_the_game_hashes_them() {
+        assert_eq!(joaat("a"), 0xca2e9442);
+        assert_eq!(joaat("RAIN"), 0x54a69840);
+        assert_eq!(joaat("SNOW"), 0xefb6eff6);
+    }
 
     #[test]
     fn patterns_read_and_find() {

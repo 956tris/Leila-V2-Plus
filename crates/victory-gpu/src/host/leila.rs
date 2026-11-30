@@ -14,11 +14,11 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_RETURN, VK_UP};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -27,25 +27,41 @@ use super::{Host, HostList, transition};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
     Heal,
-    WantedUp,
-    WantedDown,
     ClearWanted,
+    SetWanted(i32),
     NeverWanted(bool),
     Vehicle(u32),
-    HourForward,
-    HourBack,
+    SetTime(i32, i32),
     ClockPaused(bool),
-    WeatherNext,
+    /// A weather by its place in [`WEATHERS`].
+    Weather(usize),
+    WeatherFreeze,
     WeatherFree,
+    SavePosition,
+    TeleportSaved,
+    TeleportForward(i32),
 }
 
-/// What the engine lends the menu: a function that queues an [`Ask`] for the game's thread, and one that
-/// says what the last one did.
+/// What the game shows the menu, as last read on its thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub position: Option<[f32; 3]>,
+    pub clock: Option<(i32, i32)>,
+    pub weather: Option<String>,
+    pub wanted: Option<i32>,
+}
+
+/// What the engine lends the menu: a function that queues an [`Ask`] for the game's thread, one that
+/// says what the last one did, and one that gives what the game shows.
 #[derive(Clone, Copy)]
 pub struct Actions {
     pub ask: fn(Ask),
     pub last: fn() -> String,
+    pub status: fn() -> Status,
 }
+
+/// The weathers the menu offers, in the engine's order of names.
+pub const WEATHERS: [&str; 9] = ["Extra sunny", "Clear", "Clouds", "Overcast", "Foggy", "Rain", "Thunder", "Smog", "Windy"];
 
 static ACTIONS: OnceLock<Actions> = OnceLock::new();
 
@@ -114,6 +130,32 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
 }
 
+/// A switch the menu keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    NeverWanted,
+    ClockPaused,
+    Fps,
+}
+
+/// A number the menu keeps and Left / Right change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    Wanted,
+    Hour,
+    Weather,
+}
+
+/// Something of the game shown live.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readout {
+    Position,
+    Clock,
+    Weather,
+    Wanted,
+    Fps,
+}
+
 /// One line of a page.
 #[derive(Clone, Copy)]
 enum Line {
@@ -121,59 +163,93 @@ enum Line {
     Page(&'static str, usize),
     /// Does an action.
     Do(&'static str, Ask),
-    /// A toggle: its index in the menu's toggles.
-    Toggle(&'static str, usize),
+    Toggle(&'static str, Flag),
+    Slider(&'static str, Slider),
+    Show(&'static str, Readout),
 }
 
 impl Line {
     #[cfg(test)]
     fn label(&self) -> &'static str {
         match *self {
-            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) => l,
+            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) | Line::Slider(l, _) | Line::Show(l, _) => l,
         }
     }
 }
 
-const NEVER_WANTED: usize = 0;
-const CLOCK_PAUSED: usize = 1;
+const PLAYER: usize = 1;
+const WORLD: usize = 3;
 
 /// The pages: a title and its lines. The first is the main page.
 const PAGES: &[(&str, &[Line])] = &[
-    ("Leila", &[Line::Page("Player", 1), Line::Page("Vehicles", 2), Line::Page("World", 3)]),
+    (
+        "Leila",
+        &[
+            Line::Page("Player", PLAYER),
+            Line::Page("Vehicles", 2),
+            Line::Page("World", WORLD),
+            Line::Page("Teleport", 4),
+            Line::Page("Info", 5),
+            Line::Page("Settings", 6),
+        ],
+    ),
     (
         "Player",
         &[
             Line::Do("Heal and armour", Ask::Heal),
+            Line::Slider("Wanted level", Slider::Wanted),
             Line::Do("Clear wanted level", Ask::ClearWanted),
-            Line::Do("Wanted level up", Ask::WantedUp),
-            Line::Do("Wanted level down", Ask::WantedDown),
-            Line::Toggle("Never wanted", NEVER_WANTED),
+            Line::Toggle("Never wanted", Flag::NeverWanted),
         ],
     ),
     (
         "Vehicles",
         &[
-            Line::Do("Spawn vehicle 1", Ask::Vehicle(0)),
-            Line::Do("Spawn vehicle 2", Ask::Vehicle(1)),
-            Line::Do("Spawn vehicle 3", Ask::Vehicle(2)),
-            Line::Do("Spawn vehicle 4", Ask::Vehicle(3)),
-            Line::Do("Spawn vehicle 5", Ask::Vehicle(4)),
-            Line::Do("Spawn vehicle 6", Ask::Vehicle(5)),
-            Line::Do("Spawn vehicle 7", Ask::Vehicle(6)),
-            Line::Do("Spawn vehicle 8", Ask::Vehicle(7)),
-            Line::Do("Spawn vehicle 9", Ask::Vehicle(8)),
+            Line::Do("Vehicle 1", Ask::Vehicle(0)),
+            Line::Do("Vehicle 2", Ask::Vehicle(1)),
+            Line::Do("Vehicle 3", Ask::Vehicle(2)),
+            Line::Do("Vehicle 4", Ask::Vehicle(3)),
+            Line::Do("Vehicle 5", Ask::Vehicle(4)),
+            Line::Do("Vehicle 6", Ask::Vehicle(5)),
+            Line::Do("Vehicle 7", Ask::Vehicle(6)),
+            Line::Do("Vehicle 8", Ask::Vehicle(7)),
+            Line::Do("Vehicle 9", Ask::Vehicle(8)),
         ],
     ),
     (
         "World",
         &[
-            Line::Do("Time: one hour on", Ask::HourForward),
-            Line::Do("Time: one hour back", Ask::HourBack),
-            Line::Toggle("Stop the clock", CLOCK_PAUSED),
-            Line::Do("Next weather", Ask::WeatherNext),
-            Line::Do("Weather back to normal", Ask::WeatherFree),
+            Line::Slider("Hour", Slider::Hour),
+            Line::Do("Sunrise", Ask::SetTime(6, 0)),
+            Line::Do("Noon", Ask::SetTime(12, 0)),
+            Line::Do("Sunset", Ask::SetTime(19, 0)),
+            Line::Do("Midnight", Ask::SetTime(0, 0)),
+            Line::Toggle("Freeze time", Flag::ClockPaused),
+            Line::Slider("Weather", Slider::Weather),
+            Line::Do("Freeze weather", Ask::WeatherFreeze),
+            Line::Do("Normal weather", Ask::WeatherFree),
         ],
     ),
+    (
+        "Teleport",
+        &[
+            Line::Do("Save position", Ask::SavePosition),
+            Line::Do("Back to saved position", Ask::TeleportSaved),
+            Line::Do("10 m ahead", Ask::TeleportForward(10)),
+            Line::Do("50 m ahead", Ask::TeleportForward(50)),
+        ],
+    ),
+    (
+        "Info",
+        &[
+            Line::Show("Position", Readout::Position),
+            Line::Show("Time", Readout::Clock),
+            Line::Show("Weather", Readout::Weather),
+            Line::Show("Wanted level", Readout::Wanted),
+            Line::Show("Frame rate", Readout::Fps),
+        ],
+    ),
+    ("Settings", &[Line::Toggle("Frame rate counter", Flag::Fps)]),
 ];
 
 /// Keys pressed, gathered on a thread of their own every 10 ms (a frame can last longer than a press).
@@ -181,7 +257,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 5] = [VK_F4, VK_UP, VK_DOWN, VK_RETURN, VK_BACK];
+            const WATCHED: [u16; 7] = [VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -245,13 +321,25 @@ impl Buffers {
     }
 }
 
-/// What is painted: the page's title, its lines (label, toggle state), the line picked and the footer.
+/// What is shown at a line's right.
+#[derive(Clone, PartialEq)]
+enum Right {
+    Nothing,
+    Page,
+    Toggle(bool),
+    /// A slider's value, with arrows while picked.
+    Value(String),
+    /// A readout of the game.
+    Shown(String),
+}
+
+/// What is painted: the page's title, its lines, the line picked and what the last action said.
 #[derive(Clone, PartialEq)]
 struct View {
     title: &'static str,
-    lines: Vec<(&'static str, Option<bool>, bool)>,
+    lines: Vec<(&'static str, Right)>,
     at: usize,
-    footer: String,
+    footer: Option<String>,
 }
 
 /// A canvas of RGB in [0, 1], `w` by `h`.
@@ -437,14 +525,14 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
     let say = |c: &mut Canvas, text: &str, x: i32, y: i32, px: i32, bold: bool, colour: [f32; 3], alpha: f32, right: bool| {
         pen.write(c, Words { text, x, y, px, bold, colour, alpha, right })
     };
-    say(&mut c, "Leila", s(PAD), s(10), s(34), true, white, 1.0, false);
-    let sub = if view.title == "Leila" { "Mod menu" } else { view.title };
-    say(&mut c, sub, s(WIDTH - PAD), s(14), s(17), true, white, 0.92, true);
-    say(&mut c, "F4 close  \u{b7}  Backspace back", s(WIDTH - PAD), s(42), s(13), false, white, 0.78, true);
+    say(&mut c, "Leila", s(PAD), s(13), s(34), true, white, 1.0, false);
+    if view.title != "Leila" {
+        say(&mut c, view.title, s(WIDTH - PAD), s(22), s(19), true, white, 0.95, true);
+    }
     // Lines.
     let top = header as i32 + s(10);
     let first = view.at.saturating_sub(ROWS as usize - 1);
-    for (n, (label, toggle, page)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
+    for (n, (label, right_side)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
         let y = top + (n - first) as i32 * s(ROW);
         let picked = n == view.at;
         if picked {
@@ -459,28 +547,41 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
         let colour = if picked { rgb(TEXT) } else { rgb(DIM) };
         say(&mut c, label, s(PAD + 8), y + s(7), s(18), picked, colour, 1.0, false);
         let right = s(WIDTH - PAD);
-        match toggle {
-            Some(on) => {
+        match right_side {
+            Right::Toggle(on) => {
                 let (pw, ph) = (s(46) as f32, s(22) as f32);
                 c.round_rect(right as f32 - pw, (y + s(7)) as f32, pw, ph, ph / 2.0, if *on { rgb(ON) } else { rgb(OFF) }, 1.0);
                 let tag = if *on { "ON" } else { "OFF" };
                 let ink = if *on { rgb(BODY_LOW) } else { rgb(DIM) };
                 say(&mut c, tag, right - s(if *on { 14 } else { 11 }), y + s(10), s(12), true, ink, 1.0, true);
             }
-            None if *page => {
+            Right::Page => {
                 say(&mut c, "\u{203a}", right, y + s(2), s(26), false, colour, 1.0, true);
             }
-            None => {}
+            Right::Value(v) => {
+                if picked {
+                    say(&mut c, "\u{203a}", right, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
+                    let width = say(&mut c, v, right - s(16), y + s(8), s(16), true, rgb(TEXT), 1.0, true);
+                    say(&mut c, "\u{2039}", right - s(24) - width, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
+                } else {
+                    say(&mut c, v, right, y + s(8), s(16), false, rgb(DIM), 1.0, true);
+                }
+            }
+            Right::Shown(v) => {
+                say(&mut c, v, right, y + s(8), s(16), true, rgb(TEXT), 1.0, true);
+            }
+            Right::Nothing => {}
         }
     }
-    // Footer: a thin rule and what the last action said.
-    let foot = top + ROWS as i32 * s(ROW) + s(6);
-    let span = (w as i32 - 2 * s(PAD)).max(1);
-    for x in s(PAD)..(w as i32 - s(PAD)) {
-        c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
+    // Footer: what the last action said, for a few seconds after it.
+    if let Some(footer) = &view.footer {
+        let foot = top + ROWS as i32 * s(ROW) + s(6);
+        let span = (w as i32 - 2 * s(PAD)).max(1);
+        for x in s(PAD)..(w as i32 - s(PAD)) {
+            c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
+        }
+        say(&mut c, footer, s(PAD), foot + s(11), s(15), false, rgb(DIM), 1.0, false);
     }
-    c.round_rect(s(PAD) as f32, (foot + s(17)) as f32, s(8) as f32, s(8) as f32, s(4) as f32, rgb(ON), 1.0);
-    say(&mut c, &view.footer, s(PAD + 16), foot + s(11), s(14), false, rgb(DIM), 1.0, false);
     // In the format's bytes.
     let mut out = vec![0u8; pitch * h as usize];
     for y in 0..h {
@@ -498,11 +599,20 @@ pub(super) struct Leila {
     page: usize,
     at: usize,
     back: Vec<(usize, usize)>,
-    toggles: [bool; 2],
+    never_wanted: bool,
+    clock_paused: bool,
+    wanted: i32,
+    hour: i32,
+    weather: usize,
+    /// The last action's words and when they changed: shown for a few seconds.
+    said: (String, Option<Instant>),
     painted: Option<View>,
     buffers: Option<Buffers>,
     failed: bool,
 }
+
+/// How long what an action said is shown.
+const SAID_FOR: Duration = Duration::from_secs(4);
 
 impl Leila {
     pub(super) fn new() -> Leila {
@@ -510,35 +620,132 @@ impl Leila {
             // F4 must be seen while the menu is closed.
             let _ = keys();
         }
-        Leila { page: 0, at: 0, back: Vec::new(), toggles: [false; 2], painted: None, buffers: None, failed: false }
+        Leila {
+            page: 0,
+            at: 0,
+            back: Vec::new(),
+            never_wanted: false,
+            clock_paused: false,
+            wanted: 0,
+            hour: 12,
+            weather: 0,
+            said: (String::new(), None),
+            painted: None,
+            buffers: None,
+            failed: false,
+        }
     }
 
     fn open() -> bool {
         crate::LEILA_MENU_OPEN.load(Ordering::Relaxed)
     }
 
-    fn view(&self) -> View {
-        let (title, lines) = PAGES[self.page];
-        let footer = match ACTIONS.get() {
-            None => "Game actions not found in this build".to_owned(),
-            Some(a) => {
-                let last = (a.last)();
-                if last.is_empty() { "Ready".to_owned() } else { let mut ch = last.chars(); ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default() }
+    fn status() -> Status {
+        ACTIONS.get().map(|a| (a.status)()).unwrap_or_default()
+    }
+
+    fn ask(ask: Ask) {
+        if let Some(a) = ACTIONS.get() {
+            (a.ask)(ask);
+        }
+    }
+
+    fn flag(&self, flag: Flag) -> bool {
+        match flag {
+            Flag::NeverWanted => self.never_wanted,
+            Flag::ClockPaused => self.clock_paused,
+            Flag::Fps => super::menu::fps_line_on().load(Ordering::Relaxed),
+        }
+    }
+
+    fn slider(&self, slider: Slider) -> String {
+        match slider {
+            Slider::Wanted => format!("{}", self.wanted),
+            Slider::Hour => format!("{:02}:00", self.hour),
+            Slider::Weather => WEATHERS[self.weather].to_owned(),
+        }
+    }
+
+    fn readout(status: &Status, what: Readout) -> String {
+        let dash = || "\u{2014}".to_owned();
+        match what {
+            Readout::Position => status.position.map_or_else(dash, |p| format!("{:.0}, {:.0}, {:.0}", p[0], p[1], p[2])),
+            Readout::Clock => status.clock.map_or_else(dash, |(h, m)| format!("{h:02}:{m:02}")),
+            Readout::Weather => status.weather.as_ref().map_or_else(dash, |w| {
+                let w = w.to_ascii_lowercase();
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+            }),
+            Readout::Wanted => status.wanted.map_or_else(dash, |w| w.to_string()),
+            Readout::Fps => {
+                let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+                if fps > 0.0 { format!("{fps:.1}") } else { dash() }
             }
+        }
+    }
+
+    fn view(&mut self) -> View {
+        let (title, lines) = PAGES[self.page];
+        // What the last action said, while it is new.
+        if let Some(a) = ACTIONS.get() {
+            let last = (a.last)();
+            if last != self.said.0 {
+                self.said = (last, Some(Instant::now()));
+            }
+        }
+        let footer = match self.said {
+            (ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => {
+                let mut c = text.chars();
+                Some(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default())
+            }
+            _ => None,
         };
+        let status = if lines.iter().any(|l| matches!(l, Line::Show(..))) { Self::status() } else { Status::default() };
         View {
             title,
             lines: lines
                 .iter()
                 .map(|l| match *l {
-                    Line::Toggle(label, i) => (label, Some(self.toggles[i]), false),
-                    Line::Page(label, _) => (label, None, true),
-                    Line::Do(label, _) => (label, None, false),
+                    Line::Page(label, _) => (label, Right::Page),
+                    Line::Do(label, _) => (label, Right::Nothing),
+                    Line::Toggle(label, f) => (label, Right::Toggle(self.flag(f))),
+                    Line::Slider(label, s) => (label, Right::Value(self.slider(s))),
+                    Line::Show(label, r) => (label, Right::Shown(Self::readout(&status, r))),
                 })
                 .collect(),
             at: self.at,
             footer,
         }
+    }
+
+    /// Left (-1) or Right (+1) on a slider: its value moved and the game asked at once.
+    fn slide(&mut self, slider: Slider, by: i32) {
+        match slider {
+            Slider::Wanted => {
+                self.wanted = (self.wanted + by).clamp(0, 5);
+                Self::ask(Ask::SetWanted(self.wanted));
+            }
+            Slider::Hour => {
+                self.hour = (self.hour + by).rem_euclid(24);
+                Self::ask(Ask::SetTime(self.hour, 0));
+            }
+            Slider::Weather => {
+                self.weather = (self.weather as i32 + by).rem_euclid(WEATHERS.len() as i32) as usize;
+                Self::ask(Ask::Weather(self.weather));
+            }
+        }
+    }
+
+    /// A page opened: its sliders start where the game is.
+    fn enter(&mut self, page: usize) {
+        let status = Self::status();
+        match page {
+            PLAYER => self.wanted = status.wanted.unwrap_or(self.wanted).clamp(0, 5),
+            WORLD => self.hour = status.clock.map_or(self.hour, |(h, _)| h),
+            _ => {}
+        }
+        self.back.push((self.page, self.at));
+        (self.page, self.at) = (page, 0);
     }
 
     /// Keys taken once a frame.
@@ -557,33 +764,38 @@ impl Leila {
                 continue;
             }
             let lines = PAGES[self.page].1;
+            let line = lines[self.at];
             match vk {
                 VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
                 VK_DOWN => self.at = (self.at + 1) % lines.len(),
+                VK_LEFT | VK_RIGHT => {
+                    if let Line::Slider(_, s) = line {
+                        self.slide(s, if vk == VK_LEFT { -1 } else { 1 });
+                    }
+                }
                 VK_BACK => match self.back.pop() {
                     Some((page, at)) => (self.page, self.at) = (page, at),
                     None => crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed),
                 },
-                VK_RETURN => match lines[self.at] {
-                    Line::Page(_, to) => {
-                        self.back.push((self.page, self.at));
-                        (self.page, self.at) = (to, 0);
-                    }
-                    Line::Do(_, ask) => {
-                        if let Some(a) = ACTIONS.get() {
-                            (a.ask)(ask);
+                VK_RETURN => match line {
+                    Line::Page(_, to) => self.enter(to),
+                    Line::Do(_, ask) => Self::ask(ask),
+                    Line::Slider(_, s) => self.slide(s, 0),
+                    Line::Toggle(_, f) => match f {
+                        Flag::NeverWanted => {
+                            self.never_wanted = !self.never_wanted;
+                            Self::ask(Ask::NeverWanted(self.never_wanted));
                         }
-                    }
-                    Line::Toggle(_, i) => {
-                        self.toggles[i] = !self.toggles[i];
-                        let ask = match i {
-                            NEVER_WANTED => Ask::NeverWanted(self.toggles[i]),
-                            _ => Ask::ClockPaused(self.toggles[i]),
-                        };
-                        if let Some(a) = ACTIONS.get() {
-                            (a.ask)(ask);
+                        Flag::ClockPaused => {
+                            self.clock_paused = !self.clock_paused;
+                            Self::ask(Ask::ClockPaused(self.clock_paused));
                         }
-                    }
+                        Flag::Fps => {
+                            let on = super::menu::fps_line_on();
+                            on.store(!on.load(Ordering::Relaxed), Ordering::Relaxed);
+                        }
+                    },
+                    Line::Show(..) => {}
                 },
                 _ => {}
             }
@@ -666,7 +878,12 @@ mod tests {
                 }
             }
         }
-        let view = View { title: "Player", lines: vec![("Heal", None, false), ("Never wanted", Some(true), false)], at: 1, footer: "Ready".into() };
+        let view = View {
+            title: "Player",
+            lines: vec![("Heal", Right::Nothing), ("Wanted level", Right::Value("2".into())), ("Never wanted", Right::Toggle(true)), ("Time", Right::Shown("12:00".into()))],
+            at: 1,
+            footer: Some("Wanted level 2".into()),
+        };
         for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
             let (w, h) = size(1000);
             let bytes = pixel(format, TEXT).unwrap().len();
@@ -682,14 +899,13 @@ mod tests {
     #[ignore]
     fn leila_preview() {
         let Some(path) = std::env::var_os("VICTORY_LEILA_PREVIEW") else { return };
-        let mut toggles = [true, false];
-        toggles[1] = false;
-        let lines: Vec<(&str, Option<bool>, bool)> = PAGES[1].1.iter().map(|l| match *l {
-            Line::Toggle(label, i) => (label, Some(toggles[i]), false),
-            Line::Page(label, _) => (label, None, true),
-            Line::Do(label, _) => (label, None, false),
-        }).collect();
-        let view = View { title: PAGES[1].0, lines, at: 1, footer: "Wanted level 0".into() };
+        let lines = vec![
+            ("Heal and armour", Right::Nothing),
+            ("Wanted level", Right::Value("2".into())),
+            ("Clear wanted level", Right::Nothing),
+            ("Never wanted", Right::Toggle(true)),
+        ];
+        let view = View { title: "Player", lines, at: 1, footer: Some("Wanted level 2".into()) };
         let (w, h) = size(1000);
         let pitch = (w as usize * 4).next_multiple_of(256);
         let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap();
