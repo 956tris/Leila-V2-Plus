@@ -3228,6 +3228,18 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// For the gate of `crate::list::thin`: the title slots of the biggest view
+/// heap that took or gave back dynamic slots, the dynamic slots it has free
+/// now, and how many it has in all (all 0: none has yet).
+static DYNAMIC_ROOM: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// The dynamic slots free now in the title's view heap ([`DYNAMIC_ROOM`]),
+/// and how many it has in all (0: none was asked for yet).
+pub(crate) fn dynamic_room() -> (u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DYNAMIC_ROOM[1].load(Relaxed), DYNAMIC_ROOM[2].load(Relaxed))
+}
+
 /// Maximum dynamic slots permitted on a host view heap capped at
 /// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
 /// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
@@ -3645,6 +3657,7 @@ impl HostHeap {
             return None;
         };
         self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        self.note_room();
         drop(slots);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
@@ -5366,6 +5379,7 @@ impl HostHeap {
             }
             slots.release(at, n);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+            self.note_room();
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
@@ -5409,9 +5423,21 @@ impl HostHeap {
                 slots.release_batch(ranges);
             }
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+            self.note_room();
         }
         for resource in retired {
             crate::host::retire_resource(resource);
+        }
+    }
+
+    /// Notes the dynamic slots free now ([`DYNAMIC_ROOM`]), if no bigger
+    /// heap has noted its own. Under the lock of `next`.
+    fn note_room(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.count >= DYNAMIC_ROOM[0].load(Relaxed) {
+            DYNAMIC_ROOM[0].store(self.count, Relaxed);
+            DYNAMIC_ROOM[2].store(self.dynamic, Relaxed);
+            DYNAMIC_ROOM[1].store(self.free.load(Relaxed), Relaxed);
         }
     }
 

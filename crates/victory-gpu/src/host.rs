@@ -6595,6 +6595,59 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether a draw that finds no free dynamic descriptor slot waits for the
+/// next landing without the submission lock (`VICTORY_DYNAMIC_WAIT=1`; off
+/// unless asked for: everything in the air is settled under the submission
+/// lock, as before, [`settle_for_fence`]).
+///
+/// Why: the slots come back flight by flight, when the thread that lands
+/// flights is done with one (`relay_land`), and that thread never takes the
+/// submission lock. The settle waited for all of them and kept the lock
+/// meanwhile, so the submitting thread stood at the lock with submissions
+/// ready and the card ran dry behind it. Run 402, 9,000 to 11,000 draws: 0.64
+/// such settles a frame, 19.7 ms each; in the lines with a settle the frame
+/// took 92.7 ms and the card stood idle 25.7 ms, in those without 68.1 ms and
+/// 3.1 ms. (From Leila's fork; `play.rs` turns it on.)
+///
+/// What changes: the thread that translates the draw waits until a landing
+/// gave slots back, and takes them; other submissions go on meanwhile. With
+/// nothing in the air and nothing being landed no slot can come back that
+/// way: then, and without the relay, as before.
+fn dynamic_wait() -> bool {
+    crate::asked_for!("VICTORY_DYNAMIC_WAIT")
+}
+
+/// `take` found no free dynamic descriptor slots (it gives `None`): waits
+/// for flights to land, which gives their lists' slots back, and asks again.
+/// With [`dynamic_wait`] without the submission lock and only until `take`
+/// has its slots; else by [`settle_for_fence`], as before.
+pub(crate) fn wait_for_slots(mut take: impl FnMut() -> Option<u32>) -> Option<u32> {
+    if dynamic_wait() && relay() {
+        let _waiting = crate::timeline::span("waiting for landings: dynamic descriptor slots");
+        loop {
+            // (Looked at before the asking: what lands after this look is
+            // waited for below.)
+            let nothing = {
+                let line = line();
+                line.line.is_empty() && !line.settling
+            };
+            let found = take();
+            if found.is_some() {
+                return found;
+            }
+            if nothing {
+                break;
+            }
+            // A landing that ended between the asking and here is not
+            // told again: looked at once a millisecond all the same.
+            let line = line();
+            drop(LINE_LANDED.wait_timeout(line, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    settle_for_fence();
+    take()
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -9303,6 +9356,8 @@ impl Host {
                         detached.release_landed_slots();
                     }
                 }
+                // (A draw waiting for slots looks again: `wait_for_slots`.)
+                LINE_LANDED.notify_all();
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
