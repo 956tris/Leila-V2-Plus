@@ -21,7 +21,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_RETURN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::glyph;
 use super::{Host, HostList, transition};
 
 /// What the menu asks the game to do.
@@ -61,26 +60,28 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LEILA_MENU").is_some_and(|v| v == "1"))
 }
 
-/// Dots: 5x7 letters in cells of 6x10, the box's sizes in dots (scaled with the picture).
-const CELL: (u32, u32) = (6, 10);
-const COLUMNS: u32 = 34;
-const PAD: u32 = 6;
-const HEADER: u32 = 22;
-const ROWS: u32 = 12;
-const FOOTER: u32 = 14;
+/// The box's sizes at a 1080-line picture, in pixels; `scale` is thousandths of that.
+const WIDTH: u32 = 400;
+const HEADER: u32 = 74;
+const ROW: u32 = 36;
+const ROWS: u32 = 10;
+const FOOTER: u32 = 44;
+const PAD: u32 = 18;
 const UPLOADS: usize = 4;
 
 const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * PAD) * scale, (HEADER + ROWS * CELL.1 + FOOTER + 2 * PAD) * scale)
+    (WIDTH * scale / 1000, (HEADER + 10 + ROWS * ROW + FOOTER) * scale / 1000)
 }
 
 /// The menu's colours, as RGB.
-const ROSE: [u8; 3] = [0xE8, 0x4A, 0x7A];
-const BODY: [u8; 3] = [0x16, 0x12, 0x1C];
-const BAND: [u8; 3] = [0x3A, 0x2A, 0x40];
-const TEXT: [u8; 3] = [0xEE, 0xEA, 0xF2];
-const DIM: [u8; 3] = [0x9A, 0x90, 0xA6];
-const ON: [u8; 3] = [0x6E, 0xE0, 0x9A];
+const ROSE: [u8; 3] = [0xF0, 0x4A, 0x7E];
+const VIOLET: [u8; 3] = [0x74, 0x4C, 0xF0];
+const BODY_TOP: [u8; 3] = [0x18, 0x12, 0x22];
+const BODY_LOW: [u8; 3] = [0x0E, 0x0B, 0x14];
+const TEXT: [u8; 3] = [0xF4, 0xF0, 0xF8];
+const DIM: [u8; 3] = [0x9C, 0x92, 0xAE];
+const ON: [u8; 3] = [0x4E, 0xD8, 0x8C];
+const OFF: [u8; 3] = [0x4A, 0x42, 0x58];
 
 /// A colour as the swap chain's format holds it.
 fn pixel(format: DXGI_FORMAT, rgb: [u8; 3]) -> Option<Vec<u8>> {
@@ -138,39 +139,39 @@ const CLOCK_PAUSED: usize = 1;
 
 /// The pages: a title and its lines. The first is the main page.
 const PAGES: &[(&str, &[Line])] = &[
-    ("LEILA", &[Line::Page("PLAYER", 1), Line::Page("VEHICLES", 2), Line::Page("WORLD", 3)]),
+    ("Leila", &[Line::Page("Player", 1), Line::Page("Vehicles", 2), Line::Page("World", 3)]),
     (
-        "PLAYER",
+        "Player",
         &[
-            Line::Do("HEAL AND ARMOUR", Ask::Heal),
-            Line::Do("CLEAR WANTED LEVEL", Ask::ClearWanted),
-            Line::Do("WANTED LEVEL UP", Ask::WantedUp),
-            Line::Do("WANTED LEVEL DOWN", Ask::WantedDown),
-            Line::Toggle("NEVER WANTED", NEVER_WANTED),
+            Line::Do("Heal and armour", Ask::Heal),
+            Line::Do("Clear wanted level", Ask::ClearWanted),
+            Line::Do("Wanted level up", Ask::WantedUp),
+            Line::Do("Wanted level down", Ask::WantedDown),
+            Line::Toggle("Never wanted", NEVER_WANTED),
         ],
     ),
     (
-        "VEHICLES",
+        "Vehicles",
         &[
-            Line::Do("SPAWN VEHICLE 1", Ask::Vehicle(0)),
-            Line::Do("SPAWN VEHICLE 2", Ask::Vehicle(1)),
-            Line::Do("SPAWN VEHICLE 3", Ask::Vehicle(2)),
-            Line::Do("SPAWN VEHICLE 4", Ask::Vehicle(3)),
-            Line::Do("SPAWN VEHICLE 5", Ask::Vehicle(4)),
-            Line::Do("SPAWN VEHICLE 6", Ask::Vehicle(5)),
-            Line::Do("SPAWN VEHICLE 7", Ask::Vehicle(6)),
-            Line::Do("SPAWN VEHICLE 8", Ask::Vehicle(7)),
-            Line::Do("SPAWN VEHICLE 9", Ask::Vehicle(8)),
+            Line::Do("Spawn vehicle 1", Ask::Vehicle(0)),
+            Line::Do("Spawn vehicle 2", Ask::Vehicle(1)),
+            Line::Do("Spawn vehicle 3", Ask::Vehicle(2)),
+            Line::Do("Spawn vehicle 4", Ask::Vehicle(3)),
+            Line::Do("Spawn vehicle 5", Ask::Vehicle(4)),
+            Line::Do("Spawn vehicle 6", Ask::Vehicle(5)),
+            Line::Do("Spawn vehicle 7", Ask::Vehicle(6)),
+            Line::Do("Spawn vehicle 8", Ask::Vehicle(7)),
+            Line::Do("Spawn vehicle 9", Ask::Vehicle(8)),
         ],
     ),
     (
-        "WORLD",
+        "World",
         &[
-            Line::Do("TIME: ONE HOUR ON", Ask::HourForward),
-            Line::Do("TIME: ONE HOUR BACK", Ask::HourBack),
-            Line::Toggle("STOP THE CLOCK", CLOCK_PAUSED),
-            Line::Do("NEXT WEATHER", Ask::WeatherNext),
-            Line::Do("WEATHER RUNS AGAIN", Ask::WeatherFree),
+            Line::Do("Time: one hour on", Ask::HourForward),
+            Line::Do("Time: one hour back", Ask::HourBack),
+            Line::Toggle("Stop the clock", CLOCK_PAUSED),
+            Line::Do("Next weather", Ask::WeatherNext),
+            Line::Do("Weather back to normal", Ask::WeatherFree),
         ],
     ),
 ];
@@ -219,7 +220,7 @@ unsafe impl Send for Buffers {}
 impl Buffers {
     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
         let (width, height) = size(scale);
-        let pitch = (width * pixel(format, BODY)?.len() as u32).next_multiple_of(256);
+        let pitch = (width * pixel(format, TEXT)?.len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -253,84 +254,240 @@ struct View {
     footer: String,
 }
 
-/// The box painted in the format's bytes, `pitch` bytes a row.
-fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<Vec<u8>> {
-    let (width, height) = size(1);
-    let colours = [ROSE, BODY, BAND, TEXT, DIM, ON].map(|c| pixel(format, c));
-    let [rose, body, band, text, dim, on] = colours.map(|c| c.unwrap_or_default());
-    if body.is_empty() {
-        return None;
+/// A canvas of RGB in [0, 1], `w` by `h`.
+struct Canvas {
+    w: u32,
+    h: u32,
+    px: Vec<[f32; 3]>,
+}
+
+fn rgb(c: [u8; 3]) -> [f32; 3] {
+    c.map(|v| f32::from(v) / 255.0)
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+impl Canvas {
+    fn blend(&mut self, x: i32, y: i32, c: [f32; 3], a: f32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || a <= 0.0 {
+            return;
+        }
+        let p = &mut self.px[(y as u32 * self.w + x as u32) as usize];
+        *p = mix(*p, c, a.min(1.0));
     }
-    let bytes = body.len();
-    // The picture in dots, a colour index each, then scaled up.
-    let mut dots = vec![1u8; (width * height) as usize];
-    let fill = |x0: u32, y0: u32, w: u32, h: u32, c: u8, dots: &mut Vec<u8>| {
-        for y in y0..(y0 + h).min(height) {
-            for x in x0..(x0 + w).min(width) {
-                dots[(y * width + x) as usize] = c;
+
+    /// A rectangle with corners rounded by `r`, its edges smoothed, at opacity `a`.
+    #[allow(clippy::too_many_arguments)]
+    fn round_rect(&mut self, x0: f32, y0: f32, w: f32, h: f32, r: f32, c: [f32; 3], a: f32) {
+        for y in y0.floor() as i32..(y0 + h).ceil() as i32 {
+            for x in x0.floor() as i32..(x0 + w).ceil() as i32 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let dx = (x0 + r - px).max(px - (x0 + w - r)).max(0.0);
+                let dy = (y0 + r - py).max(py - (y0 + h - r)).max(0.0);
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                let inside = (0.5 - d).clamp(0.0, 1.0);
+                let edge = (x0 - px + 0.5).max(px - (x0 + w) + 0.5).max(y0 - py + 0.5).max(py - (y0 + h) + 0.5);
+                let cover = inside * (1.0 - edge.clamp(0.0, 1.0));
+                self.blend(x, y, c, cover * a);
             }
         }
-    };
-    let write = |x0: u32, y0: u32, s: &str, c: u8, dots: &mut Vec<u8>| {
-        for (i, ch) in s.bytes().enumerate() {
-            let g = glyph(ch.to_ascii_uppercase());
-            for (row, bits) in g.iter().enumerate() {
-                for col in 0..5u32 {
-                    if bits >> (4 - col) & 1 != 0 {
-                        let (x, y) = (x0 + i as u32 * CELL.0 + col, y0 + row as u32);
-                        if x < width && y < height {
-                            dots[(y * width + x) as usize] = c;
-                        }
-                    }
+    }
+}
+
+/// Text drawn by Windows (anti-aliased, in the system's Segoe UI) and blended onto a canvas in the
+/// colour given: white on black into a bitmap of the canvas's size, its grey taken as cover.
+struct Pen {
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+
+/// What a line of text is: where, how big and in what.
+struct Words<'a> {
+    text: &'a str,
+    x: i32,
+    y: i32,
+    px: i32,
+    bold: bool,
+    colour: [f32; 3],
+    alpha: f32,
+    /// `x` is where it ends.
+    right: bool,
+}
+
+impl Pen {
+    fn new(w: u32, h: u32) -> Option<Pen> {
+        use windows::Win32::Graphics::Gdi::*;
+        // SAFETY: a memory DC and a top-down 32-bit DIB section of that size, ours until dropped.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            SelectObject(dc, bitmap.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+            Some(Pen { dc, bitmap, bits: bits.cast(), w, h })
+        }
+    }
+
+    /// Writes `words` onto `canvas`; gives their width.
+    fn write(&self, canvas: &mut Canvas, words: Words) -> i32 {
+        use windows::Win32::Graphics::Gdi::*;
+        let wide: Vec<u16> = words.text.encode_utf16().collect();
+        let face: Vec<u16> = if words.bold { "Segoe UI Semibold" } else { "Segoe UI" }.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: our DC and bitmap; the font is made, used and deleted here.
+        unsafe {
+            let font = CreateFontW(
+                -words.px,
+                0,
+                0,
+                0,
+                if words.bold { 600 } else { 400 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                windows::core::PCWSTR(face.as_ptr()),
+            );
+            let old = SelectObject(self.dc, font.into());
+            let mut extent = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(self.dc, &wide, &mut extent);
+            let x = if words.right { words.x - extent.cx } else { words.x };
+            std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
+            let _ = TextOutW(self.dc, x, words.y, &wide);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize);
+            let (y0, y1) = (words.y.max(0) as u32, ((words.y + words.px * 2).max(0) as u32).min(self.h));
+            let (x0, x1) = (x.max(0) as u32, ((x + extent.cx + 2).max(0) as u32).min(self.w));
+            for py in y0..y1 {
+                for qx in x0..x1 {
+                    let i = ((py * self.w + qx) * 4) as usize;
+                    let cover = f32::from(pixels[i + 1]) / 255.0;
+                    canvas.blend(qx as i32, py as i32, words.colour, cover * words.alpha);
                 }
             }
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(font.into());
+            extent.cx
         }
-    };
-    // Header: rose, the name and the page.
-    fill(0, 0, width, HEADER, 0, &mut dots);
-    write(PAD, 4, "LEILA", 3, &mut dots);
-    if view.title != "LEILA" {
-        write(PAD + 7 * CELL.0, 4, view.title, 3, &mut dots);
     }
-    write(PAD, 13, "F4 CLOSE  BACKSPACE BACK", 1, &mut dots);
-    // Lines.
-    let top = HEADER + PAD;
-    let first = view.at.saturating_sub(ROWS as usize - 1);
-    for (k, (label, toggle, page)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
-        let y = top + (k - first) as u32 * CELL.1;
-        let picked = k == view.at;
-        if picked {
-            fill(0, y - 2, width, CELL.1, 2, &mut dots);
-            fill(0, y - 2, 2, CELL.1, 0, &mut dots);
+}
+
+impl Drop for Pen {
+    fn drop(&mut self) {
+        // SAFETY: ours, made in `new`.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(self.bitmap.into());
+            let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.dc);
         }
-        write(PAD + 4, y, label, if picked { 3 } else { 4 }, &mut dots);
-        let right = width - PAD - 4;
+    }
+}
+
+/// The box painted in the format's bytes, `pitch` bytes a row; `scale` in thousandths of 1080 lines.
+fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<Vec<u8>> {
+    let (w, h) = size(scale);
+    let bytes = pixel(format, TEXT)?.len();
+    let k = scale as f32 / 1000.0;
+    let s = |v: u32| (v as f32 * k) as i32;
+    let mut c = Canvas { w, h, px: vec![rgb(BODY_LOW); (w * h) as usize] };
+    // Body: a dark gradient top to bottom.
+    for y in 0..h {
+        let row = mix(rgb(BODY_TOP), rgb(BODY_LOW), y as f32 / h as f32);
+        for x in 0..w {
+            c.px[(y * w + x) as usize] = row;
+        }
+    }
+    // Header: rose into violet, left to right, a light sheen on its top half.
+    let header = (s(HEADER) as u32).min(h);
+    for y in 0..header {
+        let sheen = (1.0 - y as f32 / header as f32 * 2.0).max(0.0) * 0.12;
+        for x in 0..w {
+            let p = mix(rgb(ROSE), rgb(VIOLET), x as f32 / w as f32);
+            c.px[(y * w + x) as usize] = mix(p, [1.0; 3], sheen);
+        }
+    }
+    let pen = Pen::new(w, h)?;
+    let white = [1.0; 3];
+    let say = |c: &mut Canvas, text: &str, x: i32, y: i32, px: i32, bold: bool, colour: [f32; 3], alpha: f32, right: bool| {
+        pen.write(c, Words { text, x, y, px, bold, colour, alpha, right })
+    };
+    say(&mut c, "Leila", s(PAD), s(10), s(34), true, white, 1.0, false);
+    let sub = if view.title == "Leila" { "Mod menu" } else { view.title };
+    say(&mut c, sub, s(WIDTH - PAD), s(14), s(17), true, white, 0.92, true);
+    say(&mut c, "F4 close  \u{b7}  Backspace back", s(WIDTH - PAD), s(42), s(13), false, white, 0.78, true);
+    // Lines.
+    let top = header as i32 + s(10);
+    let first = view.at.saturating_sub(ROWS as usize - 1);
+    for (n, (label, toggle, page)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
+        let y = top + (n - first) as i32 * s(ROW);
+        let picked = n == view.at;
+        if picked {
+            // A glow band, strongest on the left, and the rose bar.
+            for yy in y..y + s(ROW) {
+                for x in 0..w as i32 {
+                    c.blend(x, yy, rgb(ROSE), 0.30 * (1.0 - x as f32 / w as f32) + 0.06);
+                }
+            }
+            c.round_rect(s(6) as f32, (y + s(7)) as f32, s(4) as f32, (s(ROW) - s(14)) as f32, s(2) as f32, rgb(ROSE), 1.0);
+        }
+        let colour = if picked { rgb(TEXT) } else { rgb(DIM) };
+        say(&mut c, label, s(PAD + 8), y + s(7), s(18), picked, colour, 1.0, false);
+        let right = s(WIDTH - PAD);
         match toggle {
-            Some(true) => write(right - 2 * CELL.0, y, "ON", 5, &mut dots),
-            Some(false) => write(right - 3 * CELL.0, y, "OFF", 4, &mut dots),
-            None if *page => write(right - CELL.0, y, ">", if picked { 3 } else { 4 }, &mut dots),
+            Some(on) => {
+                let (pw, ph) = (s(46) as f32, s(22) as f32);
+                c.round_rect(right as f32 - pw, (y + s(7)) as f32, pw, ph, ph / 2.0, if *on { rgb(ON) } else { rgb(OFF) }, 1.0);
+                let tag = if *on { "ON" } else { "OFF" };
+                let ink = if *on { rgb(BODY_LOW) } else { rgb(DIM) };
+                say(&mut c, tag, right - s(if *on { 14 } else { 11 }), y + s(10), s(12), true, ink, 1.0, true);
+            }
+            None if *page => {
+                say(&mut c, "\u{203a}", right, y + s(2), s(26), false, colour, 1.0, true);
+            }
             None => {}
         }
     }
-    // Footer: what the last action said.
-    let foot = top + ROWS * CELL.1 + 2;
-    fill(PAD, foot - 3, width - 2 * PAD, 1, 2, &mut dots);
-    let footer: String = view.footer.chars().take(COLUMNS as usize).collect();
-    write(PAD, foot, &footer, 4, &mut dots);
-    // Scaled, in the format's bytes.
-    let palette = [rose, body, band, text, dim, on];
-    let mut out = vec![0u8; pitch * (height * scale) as usize];
-    for y in 0..height {
-        let row = pitch * (y * scale) as usize;
-        for x in 0..width {
-            let c = &palette[usize::from(dots[(y * width + x) as usize])];
-            for i in 0..scale as usize {
-                let at = row + (x as usize * scale as usize + i) * bytes;
-                out[at..at + bytes].copy_from_slice(c);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(row..row + pitch, row + i * pitch);
+    // Footer: a thin rule and what the last action said.
+    let foot = top + ROWS as i32 * s(ROW) + s(6);
+    let span = (w as i32 - 2 * s(PAD)).max(1);
+    for x in s(PAD)..(w as i32 - s(PAD)) {
+        c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
+    }
+    c.round_rect(s(PAD) as f32, (foot + s(17)) as f32, s(8) as f32, s(8) as f32, s(4) as f32, rgb(ON), 1.0);
+    say(&mut c, &view.footer, s(PAD + 16), foot + s(11), s(14), false, rgb(DIM), 1.0, false);
+    // In the format's bytes.
+    let mut out = vec![0u8; pitch * h as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = c.px[(y * w + x) as usize].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            let at = y as usize * pitch + x as usize * bytes;
+            out[at..at + bytes].copy_from_slice(&pixel(format, p)?);
         }
     }
     Some(out)
@@ -363,10 +520,10 @@ impl Leila {
     fn view(&self) -> View {
         let (title, lines) = PAGES[self.page];
         let footer = match ACTIONS.get() {
-            None => "GAME ACTIONS NOT FOUND IN THIS BUILD".to_owned(),
+            None => "Game actions not found in this build".to_owned(),
             Some(a) => {
                 let last = (a.last)();
-                if last.is_empty() { "READY".to_owned() } else { last.to_ascii_uppercase() }
+                if last.is_empty() { "Ready".to_owned() } else { let mut ch = last.chars(); ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default() }
             }
         };
         View {
@@ -439,7 +596,7 @@ impl Leila {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
+        let scale = (height * 1000 / 1080).clamp(600, 3000);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
@@ -460,7 +617,8 @@ impl Leila {
             self.painted = Some(view);
         }
         let (w, h) = size(scale);
-        let (w, h) = (w.min(width.saturating_sub(16 * scale)), h.min(height.saturating_sub(16 * scale)));
+        let margin = 24 * scale / 1000;
+        let (w, h) = (w.min(width.saturating_sub(margin)), h.min(height.saturating_sub(margin)));
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -487,7 +645,7 @@ impl Leila {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            list.CopyTextureRegion(&to, 16 * scale, 16 * scale, 0, &from, Some(&part));
+            list.CopyTextureRegion(&to, margin, margin, 0, &from, Some(&part));
         }
     }
 }
@@ -496,25 +654,62 @@ impl Leila {
 mod tests {
     use super::*;
 
-    /// Every page a line opens is there, every label fits the box, and a view paints.
+    /// Every page a line opens is there, every line fits, and a view paints in each format.
     #[test]
     fn pages_hold_together_and_paint() {
-        for (title, lines) in PAGES {
-            assert!(title.len() < COLUMNS as usize - 8);
+        for (_, lines) in PAGES {
+            assert!(lines.len() <= ROWS as usize);
             for l in *lines {
-                assert!(l.label().len() <= COLUMNS as usize - 6, "{}", l.label());
+                assert!(l.label().len() <= 26, "{}", l.label());
                 if let Line::Page(_, to) = l {
                     assert!(*to < PAGES.len());
                 }
             }
         }
-        let view = View { title: "PLAYER", lines: vec![("HEAL", None, false), ("NEVER", Some(true), false)], at: 1, footer: "READY".into() };
-        let (w, h) = size(2);
-        let pitch = (w as usize * 4).next_multiple_of(256);
-        let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 2, pitch).unwrap();
-        assert_eq!(out.len(), pitch * h as usize);
-        // The header's first dot is rose (B, G, R, A).
-        assert_eq!(&out[..4], &[ROSE[2], ROSE[1], ROSE[0], 0xFF]);
+        let view = View { title: "Player", lines: vec![("Heal", None, false), ("Never wanted", Some(true), false)], at: 1, footer: "Ready".into() };
+        for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            let (w, h) = size(1000);
+            let bytes = pixel(format, TEXT).unwrap().len();
+            let pitch = (w as usize * bytes).next_multiple_of(256);
+            let out = paint(&view, format, 1000, pitch).unwrap();
+            assert_eq!(out.len(), pitch * h as usize);
+        }
         assert_eq!(half(1.0), 0x3C00);
     }
+    /// A preview of the menu as a picture (`cargo test -p victory-gpu leila_preview -- --ignored`), written
+    /// where `VICTORY_LEILA_PREVIEW` says, as a BMP.
+    #[test]
+    #[ignore]
+    fn leila_preview() {
+        let Some(path) = std::env::var_os("VICTORY_LEILA_PREVIEW") else { return };
+        let mut toggles = [true, false];
+        toggles[1] = false;
+        let lines: Vec<(&str, Option<bool>, bool)> = PAGES[1].1.iter().map(|l| match *l {
+            Line::Toggle(label, i) => (label, Some(toggles[i]), false),
+            Line::Page(label, _) => (label, None, true),
+            Line::Do(label, _) => (label, None, false),
+        }).collect();
+        let view = View { title: PAGES[1].0, lines, at: 1, footer: "Wanted level 0".into() };
+        let (w, h) = size(1000);
+        let pitch = (w as usize * 4).next_multiple_of(256);
+        let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap();
+        let mut bmp = Vec::new();
+        let row = w as usize * 4;
+        let size = 54 + row * h as usize;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(size as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        for y in 0..h as usize {
+            bmp.extend_from_slice(&out[y * pitch..y * pitch + row]);
+        }
+        std::fs::write(path, bmp).unwrap();
+    }
+
 }
