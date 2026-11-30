@@ -414,7 +414,21 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // A slot that shows nothing (a null view: a texture not there yet, a view the
+                // host refused) reports no texels and no levels, and 0 - 1 filled every bit of
+                // these fields: 65,536 texels each way, sixteen levels and a type of all ones.
+                // The console's empty descriptor holds 0 in them, which reads as one texel and
+                // one level, so each count is taken as at least 1 (`VICTORY_NULL_VIEW_SIZE=0`:
+                // as it comes, as before; part of the shader cache key).
+                let floor = super::null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    let x = if floor && x != one {
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one])
+                    } else {
+                        x
+                    };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),
