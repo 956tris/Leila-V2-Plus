@@ -290,7 +290,7 @@ static HITS: AtomicU32 = AtomicU32::new(0);
 /// With the probe on: guards the whole pages of `[at, at + len)`, the data of blob `name`.
 #[cfg(windows)]
 pub fn guard(name: &str, at: usize, len: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE};
     if !on() || len == 0 {
         return;
     }
