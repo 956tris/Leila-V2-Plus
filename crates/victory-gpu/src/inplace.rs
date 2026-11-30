@@ -485,6 +485,12 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// Bytes of windows in place now, from here and from `crate::port` alike
+/// (both count with [`counted`] and let go with [`gone`]).
+pub(crate) fn windows_live_bytes() -> u64 {
+    STATS[1].load(Ordering::Relaxed)
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };

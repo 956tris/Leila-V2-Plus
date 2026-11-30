@@ -4610,6 +4610,11 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(crate::texback::ReadBack, usize, crate::resource::ReadbackRows)>,
+    /// Title memory the list's shaders write in place, through windows of
+    /// the page pool used in place (`crate::port::place_window`): start and
+    /// end. Noted as written once the list has run ([`read_backs`]), so
+    /// copies of the same bytes elsewhere take them again.
+    in_place_written: Vec<(usize, usize)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4683,6 +4688,7 @@ impl Deferred {
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
+        self.in_place_written.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -6344,6 +6350,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, shape)| (at, at + shape.guest_bytes())));
         written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        written.extend(deferred.in_place_written.iter().copied());
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -7740,6 +7747,12 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    // Title memory written in place: the card's writes are in, so they are
+    // noted now (taken out first: noting reaches descriptor tables).
+    let in_place = std::mem::take(&mut list.deferred().in_place_written);
+    if !in_place.is_empty() {
+        crate::port::windows_written(&in_place);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -12209,6 +12222,7 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
+                && deferred.in_place_written.is_empty()
                 && deferred.texture_backs.is_empty())
             {
                 return false;
@@ -12445,6 +12459,19 @@ impl HostList {
     /// `address` on since the last batched clamp (true if none was noted).
     pub(crate) fn batch_written(&self, address: u64, len: u64) -> bool {
         self.deferred().batch_writes.as_ref().is_none_or(|log| log.touches(address, len))
+    }
+
+    /// The list's shaders write title memory `[address, address + len)` in
+    /// place (a window of the page pool, `crate::port::place_window`): noted
+    /// as written once the list has run.
+    pub(crate) fn defer_in_place_write(&self, address: usize, len: usize) {
+        if len > 0 {
+            let mut deferred = self.deferred();
+            let range = (address, address + len);
+            if deferred.in_place_written.last() != Some(&range) {
+                deferred.in_place_written.push(range);
+            }
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go

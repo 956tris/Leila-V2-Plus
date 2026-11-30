@@ -6058,9 +6058,14 @@ impl Shadow {
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
+        // told: the card's writes are not seen by write watching. (Windows of
+        // the page pool in place, `VICTORY_PORT_WINDOWS`, are: the range is
+        // noted written once the list has run, `crate::port::windows_written`.)
         if self.place.is_some() {
             list.note_batch_write(address, len);
+            if self.window && crate::port::is_window_in_place(self.start, self.len) {
+                list.defer_in_place_write(address as usize, len.min(self.left(address)) as usize);
+            }
             // In place the shaders write title memory itself: no snapshot, no compare and nothing
             // to copy back. The range is still declared, so the copy machinery and the late waits
             // know a flight may write these title bytes: a CPU step that reads them (a refresh of
@@ -9596,7 +9601,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| crate::port::place_window(start, len))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         remember_placed(&shadow);
         return Some(shadow);
