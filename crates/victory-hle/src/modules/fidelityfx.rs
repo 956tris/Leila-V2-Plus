@@ -33,6 +33,17 @@ use victory_pe::ImportSymbol;
 /// The DLL the title imports the API from (it loads the upscaler itself).
 pub const LOADER_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
 
+/// Preflights the signed PC upscaler on the render device before using its path.
+pub fn init_pc(dir: &std::path::Path) -> bool {
+    match pc::init(dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "PC FidelityFX is unavailable; retaining the title renderer");
+            false
+        }
+    }
+}
+
 // Return codes.
 const OK: u32 = 0;
 const PARAMETER: u32 = 6;
@@ -130,6 +141,8 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
@@ -140,7 +153,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -194,17 +207,37 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
     ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
 }
 
+/// The description of type `kind` in the chain from `desc` (the API lets
+/// the main one be anywhere in it; titles put it first), at most 16 deep.
+fn find(desc: *mut Header, kind: u64) -> Option<*mut Header> {
+    let mut at = desc;
+    for _ in 0..16 {
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes a chain of descriptions, each starting
+        // with its type and the next one's address.
+        let header = unsafe { at.read() };
+        if header.kind == kind {
+            return Some(at);
+        }
+        at = header.next;
+    }
+    None
+}
+
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
-    // SAFETY: the title passes a chain of descriptions.
-    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
+    let Some(upscale) = find(desc, CREATE_UPSCALE) else {
         return call(desc);
-    }
+    };
     // SAFETY: an upscaler description, by its type.
-    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
+    let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
+    if pc::active() && !streamline::upscaling() {
+        return pc::create(context, asked, memory);
+    }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -215,10 +248,10 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         fitted.max_render = render;
         fitted.max_output = output;
         // SAFETY: the title's description, rewritten for the call and put back.
-        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
+        unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
         let code = call(desc);
         // SAFETY: as above.
-        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        unsafe { upscale.cast::<CreateUpscale>().write(asked) };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
@@ -259,6 +292,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if let Some(code) = pc::destroy(context) {
+        return code;
+    }
     let Some(destroy) = original(1) else { return PARAMETER };
     if !context.is_null() {
         // SAFETY: the title passes its context.
@@ -272,12 +308,18 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 }
 
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, false) {
+        return code;
+    }
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::call(context, desc, true) {
+        return code;
+    }
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
         // SAFETY: the title passes a description.
@@ -294,23 +336,26 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if let Some(code) = pc::dispatch(context, desc) {
+        return code;
+    }
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
     if context.is_null() || desc.is_null() {
         return own();
     }
-    // SAFETY: the title passes a description and its context.
-    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
-    if kind != DISPATCH_UPSCALE {
+    // SAFETY: the title passes its context.
+    let handle = unsafe { *context as usize };
+    let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
         return own();
-    }
+    };
     let Some(created) = contexts(|c| c.get(&handle).copied()) else {
         once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
         return own();
     };
     // SAFETY: an upscaling, by its type.
-    let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {

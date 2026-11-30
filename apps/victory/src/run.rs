@@ -210,16 +210,31 @@ pub fn run(
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
     let available = victory_hle::streamline::init(&asked);
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_fsr_fg = pc_fsr
+        && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_fsr_fg(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path).then_some(asked.mode);
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    if pc_fsr {
+        println!(
+            "upscaling      PC AMD FidelityFX FSR ({} scale {}), native FSR 3 frame generation {}",
+            asked.mode.name(),
+            asked.mode.scale(),
+            if pc_fsr_fg { "on (2x)" } else { "off" }
+        );
     }
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());

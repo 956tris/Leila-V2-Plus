@@ -783,9 +783,9 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
     }
 }
 
-/// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
+/// The Authenticode signature of `path` (NVIDIA/AMD sign their DLLs), checked
 /// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -865,6 +865,12 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+}
+
+/// Enables AMD FSR 3 frame generation after PC FidelityFX upscaling has
+/// been validated on the host device (no DLSS required).
+pub fn enable_host_fsr_fg(dir: &Path) -> bool {
+    fsr::init(dir)
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -1131,6 +1137,63 @@ pub fn upscale(up: &Upscale) -> Taken {
 /// The title's own upscaling ran for this reason.
 pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
+}
+
+/// Raw `ID3D12Device` pointer of the selected host device (`usize`) for the PC FidelityFX upscaler.
+pub fn host_upscale_device() -> Option<usize> {
+    crate::host::host().map(|host| host.device.as_raw() as usize)
+}
+
+/// Records a PC FidelityFX upscale dispatch on the host command list in the title's order,
+/// passing raw `ID3D12GraphicsCommandList*` and `[ID3D12Resource*; 7]` pointers valid for
+/// the duration of `record`.
+pub fn record_host_upscale(
+    up: Upscale,
+    record: impl FnOnce(*mut c_void, [*mut c_void; 7]) -> bool + Send + 'static,
+) -> bool {
+    if up.resources[OUTPUT].0.is_null()
+        || up.resources.iter().any(|&(resource, state)| {
+            !resource.is_null()
+                && (!crate::resource::is_resource(resource) || plan::host_state(state).is_none())
+        })
+    {
+        return false;
+    }
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    crate::list::external(up.list, Box::new(move |host| {
+        let mut textures: [Option<ID3D12Resource>; 7] = std::array::from_fn(|_| None);
+        for (i, (resource, state)) in up.resources.into_iter().enumerate() {
+            if resource.is_null() {
+                continue;
+            }
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return false;
+            }
+            let Some(wanted) = plan::host_state(state) else { return false };
+            let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
+                return false;
+            };
+            if actual != wanted {
+                return false;
+            }
+            textures[i] = Some(texture);
+        }
+        let raw_textures = std::array::from_fn(|i| {
+            textures[i].as_ref().map_or(std::ptr::null_mut(), Interface::as_raw)
+        });
+        if record(host.list.as_raw(), raw_textures) {
+            crate::external::output_written(up.resources[OUTPUT].0);
+            if fsr::noting() {
+                note(host, &up, id);
+            }
+        }
+        true
+    }))
+}
+
+/// Waits for submitted host-upscaler work before destroying its context.
+pub fn finish_host_upscale() {
+    crate::external::finish_submitted();
 }
 
 /// What an upscaling's textures must be for DLSS, checked on the title's
