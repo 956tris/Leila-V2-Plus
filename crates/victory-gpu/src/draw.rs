@@ -3518,10 +3518,10 @@ impl State {
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         tells.tell(index, write, Told::Held(frame + most));
-                        if refused > 1024 {
+                        if refused > 128 {
                             break;
                         }
-                    } else if refused > 256 {
+                    } else if refused > 64 {
                         break;
                     }
                     continue;
