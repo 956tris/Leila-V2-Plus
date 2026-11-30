@@ -165,6 +165,31 @@ const ABOUT_S_RES: [&str; 3] = [
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+/// Leila: that line, and the note line, when the Leila launcher started this run.
+const LEILA_REPO: &str = "LEILA  GITHUB.COM/TSHADOFR/LEILA";
+const LEILA_NOTE: &str = "OTHER SETTINGS ARE IN THE LEILA LAUNCHER";
+
+/// Leila: whether the Leila launcher started this run (`VICTORY_LEILA_LAUNCHER=1`). It passes the
+/// layer's switches itself and starts the title with `run`, which reads no menu file: the menu
+/// then shows only what works from here (the lines that change at once, the saves, the key
+/// bindings), as the launcher's settings are not under the names this menu reads.
+fn leila() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEILA_LAUNCHER").is_some_and(|v| v == "1"))
+}
+
+fn repo() -> &'static str {
+    if leila() { LEILA_REPO } else { REPO }
+}
+
+/// The note line while nothing else is said.
+fn note_default() -> &'static str {
+    if leila() { LEILA_NOTE } else { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE" }
+}
+
+/// The actions left out under the Leila launcher: saving the settings, restarting and preloading
+/// (the launcher does those).
+const LEILA_LEFT_OUT: [usize; 4] = [0, 1, PRELOAD, 3];
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -1042,7 +1067,12 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None }
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        // The first line shown is the one picked (under the Leila launcher the first lines are left out).
+        if let Some(&first) = menu.rows().first() {
+            menu.at = first;
+        }
+        menu
     }
 
     fn open() -> bool {
@@ -1056,6 +1086,12 @@ impl Menu {
 
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
+        if leila() {
+            return match ITEMS.get(row) {
+                Some(item) => !item.live,
+                None => LEILA_LEFT_OUT.contains(&(row - ITEMS.len())),
+            };
+        }
         let series_s = self.value(CONSOLE) == "series-s";
         ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
     }
@@ -1185,8 +1221,8 @@ impl Menu {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(if self.note.is_empty() { note_default().to_owned() } else { self.note.clone() });
+        out.push(repo().to_owned());
         out
     }
 
@@ -1211,8 +1247,8 @@ impl Menu {
         }
         out.push(String::new());
         out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(if self.note.is_empty() { note_default().to_owned() } else { self.note.clone() });
+        out.push(repo().to_owned());
         out
     }
 
@@ -1258,7 +1294,7 @@ impl Menu {
         out.push(String::new());
         out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(repo().to_owned());
         out
     }
 

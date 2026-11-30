@@ -208,7 +208,7 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+pub(crate) const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 /// Writes the default bindings to `file` if nothing is there, and never over a file that is:
 /// the file is made and opened in one step that fails when it exists (`create_new`), and
