@@ -5937,6 +5937,37 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
+/// Whether a copy at its place in a list ([`place`]) into bytes that flights in the air may write is taken for
+/// the title's own: title memory takes it at submission, as with nothing in the air, and the steps of the
+/// submission that read its destination on the CPU do not wait for the flights (`VICTORY_PLACED_TITLE=1`; off
+/// by default).
+///
+/// The title copies a few hundred bytes of constants a frame into its ring, in the heap that the skinning
+/// passes declare written as a whole, and fills a constant buffer from them in the same submission. The copy
+/// was left to the card alone, so the fill stood until every flight had landed: on an RTX 2060 SUPER (Leila,
+/// 2026-11-28, the first mission) 30 to 52 ms a frame of the submitting thread's 93 to 131, the frame line's
+/// "title memory read ... a fill of upload memory", with 0.29 submissions a frame refused for the card's steps.
+///
+/// `declared`: whether a flight in the air declares the destination at all. Where none does, nothing in the
+/// air can write it, whatever landed there before, so only the copy's source is in question
+/// ([`fill_is_titles`]). Where one does, the destination counts as the title's while no shader's write went
+/// into it in the last 600 frames. `VICTORY_PLACED_UNDECLARED=0`: the last 600 frames asked of every
+/// destination.
+///
+/// The reference of the destination's host copy is left as it is (it takes the bytes when this submission
+/// lands, [`place::Placed::prepare`]): a flight ahead of it, whose snapshot holds the bytes from before the
+/// copy, finds them equal to the reference and puts nothing over the copy in title memory.
+///
+/// What can go wrong: a flight in the air whose shader does write those bytes, for the first time in 600
+/// frames, lands after the copy was taken: title memory holds its bytes, not the copy's, until this submission
+/// lands (the card has them in the right order all along).
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
+    const SMALL: usize = 64 << 10;
+    crate::asked_for!("VICTORY_PLACED_TITLE")
+        && len <= SMALL
+        && (!declared && crate::toggled!("VICTORY_PLACED_UNDECLARED") || !crate::watch::landed_lately(dst, len, 600))
+}
+
 /// Diagnostics: the waits for flights, by what waited, why it was not done
 /// on the card ([`card_steps`]), its bytes, and the declared write it lies
 /// in (start, bytes).
@@ -13046,12 +13077,28 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // Under flights' declared writes, but the title's own by what has landed there
+                    // (`placed_is_titles`).
+                    let titles = !free && p.titles(air);
                     batch.fill();
-                    if free {
+                    if free || titles {
                         batch.title_written();
                     }
+                    if titles {
+                        static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::info!(
+                                n,
+                                dst = format_args!("{:#x}", p.dst),
+                                src = format_args!("{:#x}", p.src),
+                                len = p.len,
+                                "a copy at its place taken for the title's own under flights' declared writes: what reads it on the CPU does not wait for them (VICTORY_PLACED_TITLE)"
+                            );
+                        }
+                    }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
-                    match p.prepare(free, kept) {
+                    match p.prepare(free, kept, titles) {
                         Some((bytes, true)) => {
                             if kept {
                                 batch.kept.push(((n, i), bytes.clone()));
