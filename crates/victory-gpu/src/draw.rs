@@ -490,6 +490,13 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// Whether a full wait is left out when nothing that writes was recorded in
+/// the list since the last one (`VICTORY_QUIET_WAITS=1`; off by default).
+pub(crate) fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -559,6 +566,9 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// No dispatch, drawing shader that writes, copy, clear or resolve was
+    /// recorded in this host list since our last full wait ([`quiet_waits`]).
+    quiet: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -1277,7 +1287,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -3254,6 +3264,20 @@ impl State {
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let frame_pass = !required && !baking && sync.is_none();
+        if crate::descriptor::host::due_index()
+            && frame_pass
+            && let Some(cap) = texspk_pass_ms()
+            && PASS_FRAME.load(Ordering::Relaxed) == frame
+            && PASS_FRAME_NANOS.load(Ordering::Relaxed) >= cap.saturating_mul(1_000_000)
+        {
+            before(1, || {
+                host.texture_views_remade();
+                host.texture_slots_flip();
+            });
+            return false;
+        }
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -3281,7 +3305,6 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -5402,6 +5425,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.quiet = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5412,12 +5436,46 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            self.quiet = false;
             self.batch = None;
         }
     }
 
+    /// A copy, clear or resolve was recorded ([`quiet_waits`]).
+    pub(crate) fn wrote(&mut self) {
+        self.quiet = false;
+    }
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        let needed = !self.quiet;
+        self.quiet = true;
+        needed || !quiet_waits()
+    }
+
+    const QUIET_USE: usize = usize::MAX - 0x79;
+
+    /// Whether anything that writes was recorded in `list` since our last
+    /// full wait, without counting one (`list::uav_fold`).
+    pub(crate) fn wrote_since_wait(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        !self.quiet
+    }
+
+    /// A full wait of the title's was kept (`list::uav_fold`).
+    pub(crate) fn waited(&mut self) {
+        self.quiet = true;
+    }
+
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.quiet = false;
         self.window = None;
         self.batch = None;
     }
@@ -5461,7 +5519,8 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let wait = self.wait_needed(list);
+        let (mut table, scratch) = crate::indirect::open_batch_with_wait(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5634,13 +5693,15 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                let wait = self.wait_needed(list);
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead_with_wait(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound_with_wait(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
+                    self.quiet = false;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };

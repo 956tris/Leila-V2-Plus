@@ -2407,6 +2407,36 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// `VICTORY_TEXTURE_SOFT_MB`: past this many bytes of host copies of
+/// textures the title fills, the sweep lets go of those idle
+/// [`SOFT_IDLE_MS`] and more down to it ([`soft_keep`]). Unset: none.
+pub(crate) fn soft_budget() -> Option<u64> {
+    static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+/// Idle time of a copy that may go past the soft budget.
+const SOFT_IDLE_MS: u64 = 5_000;
+
+/// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
+pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sweep's idle time and bytes at most (`kept`) with `filled` bytes of
+/// copies against a soft budget of `soft`: under it as they are; over it,
+/// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
+/// card's own rule lets go as well.
+fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    let (idle_ms, most) = kept;
+    if filled <= soft {
+        return kept;
+    }
+    let over = filled - soft;
+    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2456,6 +2486,16 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    };
+    let (idle_ms, most) = match soft_budget() {
+        Some(soft) => {
+            let filled = KINDS[1].load(Relaxed);
+            if filled > soft {
+                SOFT_SWEEPS.fetch_add(1, Relaxed);
+            }
+            soft_keep(filled, soft, (idle_ms, most))
+        }
+        None => (idle_ms, most),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.

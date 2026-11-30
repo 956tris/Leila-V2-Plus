@@ -909,6 +909,91 @@ fn uav_fold() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_UAV_FOLD").as_deref() == Ok("1"))
 }
 
+/// Whether the title's full wait has anything recorded to wait for
+/// (`crate::draw::State::wait_needed`).
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| needed = state.wait_needed(list));
+    needed
+}
+
+/// `VICTORY_WAIT_SHARE=1`: a full wait of the title is left out when the
+/// call recorded before it on the same host list was a full wait too, with
+/// only bindings since (`thin::binds_only`).
+#[cfg(windows)]
+fn wait_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_SHARE").as_deref() == Ok("1"))
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While a written-down list is translated (`thin`) with `wait_share`:
+    /// `Some(raw)` for the host list whose last recorded call was a full wait,
+    /// `Some(0)` if other work was recorded since, `None` otherwise.
+    pub(super) static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a full wait on `list` can be left out (`wait_share`). If not,
+/// the one about to be recorded is noted.
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    use windows::core::Interface;
+    let at = list.list.as_raw() as usize;
+    match QUIET.get() {
+        Some(q) if q == at => true,
+        Some(_) => {
+            QUIET.set(Some(at));
+            false
+        }
+        None => false,
+    }
+}
+
+/// Leaves out the unordered access barriers of `host` that `wrote` and `all`
+/// make needless, keeping the rest in order at the front.
+#[cfg(windows)]
+fn fold_uavs(host: &mut [Barrier], wrote: bool, all: bool) -> (usize, bool) {
+    let all = wrote && (all || host.iter().any(|b| b.kind == 2 && b.first.is_null()));
+    let mut n = 0;
+    for i in 0..host.len() {
+        if host[i].kind == 2 && (all || !wrote) {
+            continue;
+        }
+        host[n] = host[i];
+        n += 1;
+    }
+    (n, all)
+}
+
+#[cfg(windows)]
+fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_buffers: bool) -> (usize, bool) {
+    let named = on_buffers || host.iter().any(|b| b.kind == 2);
+    let mut wrote = true;
+    if named && uav_fold() {
+        with_state(this, |list, state| wrote = state.wrote_since_wait(list));
+    }
+    if !uav_fold() {
+        let all = on_buffers && wait_needed(this) && (!host.is_empty() || !wait_shared(list));
+        #[cfg(feature = "diagnostics")]
+        if all {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        return (host.len(), all);
+    }
+    let (n, all) = fold_uavs(host, wrote, on_buffers);
+    let all = all && (n > 0 || !wait_shared(list));
+    if all {
+        with_state(this, |_, state| state.waited());
+        #[cfg(feature = "diagnostics")]
+        if on_buffers {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+    }
+    (n, all)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -929,18 +1014,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let on_buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
-        let has_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
-        if uav_fold() && (on_buffers || has_global_uav) {
-            host.retain(|b| b.kind != 2);
+        let (n, all) = uav_waits(this, list, &mut host, on_buffers);
+        host.truncate(n);
+        if all {
             host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            if on_buffers {
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-            }
-        } else if on_buffers {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1102,6 +1179,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            with_state(this, |_, state| state.wrote());
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1331,6 +1409,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1478,6 +1557,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1532,6 +1612,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1579,6 +1660,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1727,12 +1809,14 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            #[cfg(feature = "diagnostics")]
-            list.mark_between(crate::host::between::TITLE_BARRIER);
+            if wait_needed(this) && !wait_shared(list) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                #[cfg(feature = "diagnostics")]
+                list.mark_between(crate::host::between::TITLE_BARRIER);
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2307,12 +2391,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        #[cfg(feature = "diagnostics")]
-        list.mark_between(crate::host::between::TITLE_BARRIER);
+        if wait_needed(this) && !wait_shared(list) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            #[cfg(feature = "diagnostics")]
+            list.mark_between(crate::host::between::TITLE_BARRIER);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);
