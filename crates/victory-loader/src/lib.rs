@@ -48,6 +48,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod save_probe;
+#[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;

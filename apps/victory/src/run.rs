@@ -751,6 +751,14 @@ pub fn run(
             }
         }
     }
+    // Leila, diagnostics: the title's cipher setups logged (VICTORY_SAVE_PROBE=1).
+    #[cfg(windows)]
+    if execute && victory_loader::save_probe::on() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let set = unsafe { victory_loader::save_probe::apply(image.base(), size) };
+        println!("save probe: {}", if set { "set" } else { "not set" });
+    }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (victory-gpu), and the title

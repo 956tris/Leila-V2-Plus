@@ -479,6 +479,36 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // Leila: a guarded page of a save as read (VICTORY_SAVE_PROBE=1): who touched it, logged.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == 0x8000_0001u32 as i32 {
+        // SAFETY: as above; a guard-page fault carries (read or write, address).
+        let (rec, ctx) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+        let address = rec.ExceptionInformation[1];
+        if crate::save_probe::guarded(address) {
+            if crate::save_probe::log_hit() {
+                let frames: Vec<String> = unwind(*ctx).into_iter().take(12).map(|pc| locate(pc as usize)).collect();
+                tracing::info!(
+                    address = format_args!("{address:#x}"),
+                    write = rec.ExceptionInformation[0],
+                    at = %locate(ctx.Rip as usize),
+                    rcx = format_args!("{:#x}", ctx.Rcx),
+                    rdx = format_args!("{:#x}", ctx.Rdx),
+                    r8 = format_args!("{:#x}", ctx.R8),
+                    frames = %frames.join(" < "),
+                    "save probe: the title touched a save it read"
+                );
+            }
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
+    // Leila: the save probe's breakpoint (VICTORY_SAVE_PROBE=1), logged and moved past.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
+        && crate::save_probe::hit(unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
