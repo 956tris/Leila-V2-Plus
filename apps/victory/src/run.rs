@@ -26,6 +26,88 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// Lowers Windows scheduling latency and prevents EcoQoS throttling for the
+/// duration of the title run (no external boost DLL needed).
+#[cfg(windows)]
+fn ryzen_win32_boost() {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(process: *mut c_void, priority_class: u32) -> i32;
+        fn SetProcessPriorityBoost(process: *mut c_void, disable_priority_boost: i32) -> i32;
+        fn SetProcessInformation(
+            process: *mut c_void,
+            process_information_class: u32,
+            process_information: *const c_void,
+            process_information_size: u32,
+        ) -> i32;
+        fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
+        fn LoadLibraryA(lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+    }
+
+    // SAFETY: Process-wide QoS, priority, and timer resolution calls operate
+    // only on the current process handle and validated function pointers.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let state = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        let eco_ok = SetProcessInformation(
+            proc,
+            PROCESS_POWER_THROTTLING,
+            (&raw const state).cast::<c_void>(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
+        let prio_ok = SetPriorityClass(proc, HIGH_PRIORITY_CLASS) != 0;
+        let _ = SetProcessPriorityBoost(proc, 0);
+
+        let winmm = LoadLibraryA(c"winmm.dll".as_ptr().cast::<u8>());
+        if !winmm.is_null() {
+            let p = GetProcAddress(winmm, c"timeBeginPeriod".as_ptr().cast::<u8>());
+            if !p.is_null() {
+                let time_begin_period: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(p);
+                let _ = time_begin_period(1);
+            }
+        }
+
+        let mut timer_ms = 1.0_f64;
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast::<u8>());
+        if !ntdll.is_null() {
+            let p = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast::<u8>());
+            if !p.is_null() {
+                let nt_set_timer: unsafe extern "system" fn(u32, u8, *mut u32) -> i32 =
+                    std::mem::transmute(p);
+                let mut actual_100ns = 0_u32;
+                if nt_set_timer(5000, 1, &raw mut actual_100ns) >= 0 && actual_100ns > 0 {
+                    timer_ms = f64::from(actual_100ns) / 10_000.0;
+                }
+            }
+        }
+
+        println!(
+            "ryzen boost    EcoQoS={}, timer={timer_ms:.2}ms, priority={}",
+            if eco_ok { "off" } else { "unchanged" },
+            if prio_ok { "HIGH" } else { "unchanged" }
+        );
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -116,6 +198,7 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        ryzen_win32_boost();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -156,9 +239,26 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    let build = victory_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+    let title_patches_on = std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0");
+    if upscaler.is_none()
+        && title_patches_on
+        && let Some(build) = build
+        && !build.patches.is_empty()
+    {
+        let ops: Vec<(u32, Vec<u8>, Vec<u8>)> = build
+            .patches
+            .iter()
+            .map(|p| (p.rva, p.expect.to_vec(), p.write.to_vec()))
+            .collect();
+        prepared.patch(&ops).context("applying title code patches")?;
+        for p in build.patches {
+            println!("title patch    +{:#x} {}: applied", p.rva, p.name);
+        }
     }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
