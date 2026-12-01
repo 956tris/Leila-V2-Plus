@@ -101,6 +101,8 @@ impl Ring {
                 _ => Full::Held,
             });
         }
+        let occupied = end - state.entries.front().map_or(start, |entry| entry.start);
+        super::transfer_meter::peak(self.kind == Kind::Readback, occupied);
         state.entries.push_back(Entry { start, fence: None, held: true });
         state.next = end;
         Ok(Slice { ring: self.clone(), start, offset, len, submitted: false })
@@ -181,7 +183,7 @@ mod tests {
     use windows::core::Interface;
 
     #[test]
-    fn warp_upload_snapshot_and_readback_hold_their_ring_slices() {
+    fn warp_upload_snapshot_and_readback_precedes_title_completion() {
         const SIZE: u64 = 64 << 10;
         let _turn = crate::indirect::tests::warp_turn();
         let device = crate::inplace::tests::warp().expect("WARP device");
@@ -251,7 +253,8 @@ mod tests {
             assert_eq!(readback.reserve(SIZE, fence.GetCompletedValue()).err(), Some(Full::Held));
             assert_eq!(std::slice::from_raw_parts(back.mapped(), title.len()), [0x5a_u8; 32]);
             assert_eq!(title, [0xa5_u8; 32]);
-            drop(back);
+            let mut title_target = Box::new([0xa5_u8; 32]);
+            crate::host::vram_readback::assert_title_completion((allocator, list), back, &mut title_target[..], &[0x5a_u8; 32]);
             assert_eq!(readback.reserve(SIZE, fence.GetCompletedValue()).expect("reuse consumed readback").offset, 0);
         }
     }

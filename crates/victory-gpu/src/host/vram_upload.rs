@@ -5,6 +5,7 @@
 //! oldest still-live use. It does not put title pointers in GPU work.
 
 use super::{Host, Prelude, copy_mapped, fail};
+use super::transfer_meter::{self, Field};
 use super::vram_ring::{Full, Ring, Slice};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -118,16 +119,28 @@ impl Upload {
     }
 
     fn capture(&mut self, host: &Host, target: &ID3D12Resource, offset: u64, address: usize, len: u64) {
+        let mut full_since = None;
         let data = loop {
             let completed = self.completed();
             match self.ring.reserve(len, completed) {
                 Ok(data) => break data,
-                Err(Full::Held) if !self.pending.is_empty() => self.flush(host),
-                Err(Full::Fence(fence)) => self.wait(fence),
+                Err(Full::Held) if !self.pending.is_empty() => {
+                    full_since.get_or_insert_with(std::time::Instant::now);
+                    self.flush(host);
+                }
+                Err(Full::Fence(fence)) => {
+                    full_since.get_or_insert_with(std::time::Instant::now);
+                    self.wait(fence);
+                }
                 Err(_) => fail(format_args!("could not reserve {len} bytes of the VRAM-only upload ring")),
             }
         };
+        if let Some(start) = full_since {
+            transfer_meter::add(Field::UploadFull, 1);
+            transfer_meter::add(Field::UploadFullUs, start.elapsed().as_micros() as u64);
+        }
         copy_mapped(data.mapped(), address as *const u8, len as usize, false);
+        transfer_meter::add(Field::UploadBytes, len);
         self.pending.push(Copy { target: target.clone(), offset, data });
     }
 }

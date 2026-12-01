@@ -4476,6 +4476,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    transfer_meter::waited(why, us);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
@@ -4797,6 +4798,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod transfer_meter;
 mod vram_readback;
 mod vram_ring;
 mod vram_upload;
@@ -4979,6 +4981,16 @@ pub(crate) fn walls_trace() -> bool {
 enum VramBack<'a> {
     Relay(vram_readback::Ready),
     Here(&'a Host, &'a [Declared], &'a mut u64),
+}
+
+/// This call returns only once the ready bytes are in title memory.
+/// Flight completion writes (and queued title fences) are after this
+/// boundary, even though the graphics fence has already passed.
+fn after_vram_readback(ready: Option<vram_readback::Ready>, next: impl FnOnce()) {
+    if let Some(ready) = ready {
+        read_backs(None, Some(VramBack::Relay(ready)));
+    }
+    next();
 }
 
 fn read_backs(list: Option<&HostList>, vram: Option<VramBack<'_>>) {
@@ -5526,6 +5538,7 @@ impl Host {
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                        transfer_meter::add(transfer_meter::Field::LegacySent, bytes);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
@@ -6072,6 +6085,7 @@ impl Host {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+            transfer_meter::add(transfer_meter::Field::LegacyFetched, total);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
@@ -6233,12 +6247,11 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    if let Some(ready) = flight.vram_read.take() {
-                        read_backs(None, Some(VramBack::Relay(ready)));
-                    }
-                    for &i in &flight.order {
-                        read_backs(Some(flight.lists[i].host()), None);
-                    }
+                    after_vram_readback(flight.vram_read.take(), || {
+                        for &i in &flight.order {
+                            read_backs(Some(flight.lists[i].host()), None);
+                        }
+                    });
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -6404,6 +6417,7 @@ impl Host {
                 use crate::shadow::CARD_STATS;
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
+                transfer_meter::add(transfer_meter::Field::LegacyFetched, total);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -6686,6 +6700,7 @@ impl Host {
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                transfer_meter::waited(why, gpu.as_micros() as u64);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
                     format!("{flights} submissions sent ahead, settled together")
@@ -6741,12 +6756,11 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        if let Some(ready) = flight.vram_read.take() {
-                            read_backs(None, Some(VramBack::Relay(ready)));
-                        }
-                        for &i in &flight.order {
-                            read_backs(Some(flight.lists[i].host()), None);
-                        }
+                        after_vram_readback(flight.vram_read.take(), || {
+                            for &i in &flight.order {
+                                read_backs(Some(flight.lists[i].host()), None);
+                            }
+                        });
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -7071,10 +7085,24 @@ impl Host {
             );
             if !direct.is_empty() {
                 let pending = if late {
-                    vram_readback::record(self, &direct).or_else(|| {
-                        self.settle(&mut submitted, WHY_SYNC);
-                        vram_readback::record(self, &direct)
-                    })
+                    match vram_readback::record(self, &direct) {
+                        Ok(ready) => ready,
+                        Err(vram_readback::RecordError::Ring(vram_ring::Full::Oversize)) => {
+                            transfer_meter::add(transfer_meter::Field::ReadbackOversize, 1);
+                            self.settle(&mut submitted, WHY_SYNC);
+                            None
+                        }
+                        Err(error) => {
+                            let started = std::time::Instant::now();
+                            self.settle(&mut submitted, WHY_SYNC);
+                            let ready = vram_readback::record(self, &direct).ok().flatten();
+                            if matches!(error, vram_readback::RecordError::Ring(_)) {
+                                transfer_meter::add(transfer_meter::Field::ReadbackFull, 1);
+                                transfer_meter::add(transfer_meter::Field::ReadbackFullUs, started.elapsed().as_micros() as u64);
+                            }
+                            ready
+                        }
+                    }
                 } else {
                     None
                 };
@@ -7313,6 +7341,7 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        transfer_meter::add(transfer_meter::Field::SyncGpuUs, gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs

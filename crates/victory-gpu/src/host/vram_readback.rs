@@ -6,7 +6,8 @@
 //! larger than the ring is copied back synchronously in bounded pieces.
 
 use super::{Declared, Host, Prelude, fail, join_ranges, write_mapped};
-use super::vram_ring::Ring;
+use super::transfer_meter::{self, Field};
+use super::vram_ring::{Full, Ring};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
 use windows::core::Interface;
@@ -73,19 +74,48 @@ impl Ready {
 
 static SPARE: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
-pub(super) fn record(host: &Host, declared: &[Declared]) -> Option<(Ready, ID3D12CommandList)> {
+#[cfg(test)]
+pub(super) fn assert_title_completion(
+    list: Prelude, slot: super::vram_ring::Slice, title: &mut [u8], expected: &[u8],
+) {
+    let object = list.1.as_raw() as usize;
+    let ready = Ready {
+        list, slot, declared: Vec::new(),
+        targets: vec![(title.as_mut_ptr() as usize, title.len())],
+    };
+    let mut completion: u64 = 0;
+    assert_ne!(title, expected);
+    super::after_vram_readback(Some(ready), || {
+        assert_eq!(title, expected, "title readback precedes the completion write");
+        assert_eq!(completion, 0);
+        crate::queue::Written::Value(42).write((&raw mut completion).cast(), 8);
+    });
+    assert_eq!(completion, 42);
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.1.as_raw() as usize != object);
+}
+
+pub(super) enum RecordError {
+    Ring(Full),
+    NoPrelude,
+}
+
+pub(super) fn record(host: &Host, declared: &[Declared]) -> Result<Option<(Ready, ID3D12CommandList)>, RecordError> {
     let mut pieces = Vec::new();
     each_piece(declared, |piece| pieces.push(piece));
     let len: u64 = pieces.iter().map(|piece| piece.len as u64).sum();
+    if len == 0 {
+        return Ok(None);
+    }
     let slot = state(host).lock().unwrap_or_else(|e| e.into_inner())
-        .ring.reserve(len, host.fence_completed()).ok()?;
+        .ring.reserve(len, host.fence_completed()).map_err(RecordError::Ring)?;
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    let list = spare.or_else(|| host.make_prelude())?;
+    let list = spare.or_else(|| host.make_prelude()).ok_or(RecordError::NoPrelude)?;
     let named = record_pieces(&list, &slot, &pieces).unwrap_or_else(|error| {
         fail(format_args!("could not record a VRAM-only readback ({error})"))
     });
     let targets = pieces.iter().map(|piece| (piece.address, piece.len)).collect();
-    Some((Ready { list, slot, declared: declared.to_vec(), targets }, named))
+    transfer_meter::add(Field::ReadbackBytes, len);
+    Ok(Some((Ready { list, slot, declared: declared.to_vec(), targets }, named)))
 }
 
 pub(super) fn land(host: &Host, declared: &[Declared], submitted: &mut u64) -> u64 {
@@ -161,6 +191,7 @@ fn put(at: usize, data: *const u8, len: usize) {
 
 impl Readback {
     fn copy(&self, host: &Host, pieces: &[Piece<'_>], len: u64, submitted: &mut u64) {
+        let started = std::time::Instant::now();
         let Ok(mut slot) = self.ring.reserve_after_fences(host, len) else {
             fail(format_args!("no room for a {len}-byte VRAM-only readback"));
         };
@@ -180,10 +211,13 @@ impl Readback {
         if !host.wait_fence_for(*submitted, 15_000) || host.fence_completed() == u64::MAX {
             fail(format_args!("VRAM-only readback did not reach fence {}", *submitted));
         }
+        transfer_meter::add(Field::ReadbackBytes, len);
+        transfer_meter::add(Field::SyncChunks, 1);
         let mut offset = 0;
         for piece in pieces {
             put(piece.address, slot.mapped().wrapping_add(offset), piece.len);
             offset += piece.len;
         }
+        transfer_meter::add(Field::SyncChunkUs, started.elapsed().as_micros() as u64);
     }
 }

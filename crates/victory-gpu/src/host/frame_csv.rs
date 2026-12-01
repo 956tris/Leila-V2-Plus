@@ -38,6 +38,7 @@ use std::io::Write as _;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use super::transfer_meter;
 use super::{CARD_CLOCK_US, COPY_BACK, PREPARING, SUBMISSION_US};
 
 /// The columns, in the order of a line.
@@ -82,6 +83,7 @@ pub(super) struct FrameCsv {
     memory: (f64, f64, Option<f64>),
     sampled: Instant,
     command_counts: [u64; 2],
+    transfers: transfer_meter::Sample,
 }
 
 impl FrameCsv {
@@ -110,7 +112,7 @@ impl FrameCsv {
         } else {
             ""
         };
-        if writeln!(out, "{HEADER}{shared_header}").is_err() {
+        if writeln!(out, "{HEADER}{shared_header}{}", transfer_meter::HEADER).is_err() {
             return None;
         }
         tracing::info!(file = %path.display(), "a line for every frame (VICTORY_FRAME_CSV)");
@@ -123,6 +125,7 @@ impl FrameCsv {
             flushed: now,
             memory: sample_memory(),
             sampled: now,
+            transfers: transfer_meter::Sample::now(),
             command_counts: {
                 let [_, _, allocators, lists] = crate::shared_memory::commands();
                 [allocators, lists]
@@ -180,6 +183,7 @@ impl FrameCsv {
             self.command_counts = [allocators_made, lists_made];
             let _ = write!(self.line, ",{shared:.2},{allocators},{lists},{new_allocators},{new_lists}");
         }
+        self.transfers.append(&mut self.line);
         self.line.push('\n');
         if self.out.write_all(self.line.as_bytes()).is_err() {
             // A full disk must not slow the run: nothing more is written.
