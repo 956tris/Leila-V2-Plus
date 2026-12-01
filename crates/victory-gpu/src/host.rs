@@ -3799,11 +3799,17 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Only index the copies flights may be writing. A flight can finish
     // during this walk, but none can begin writing before it finishes.
     let mut places: ByCopy<usize> = ByCopy::default();
+    let mut direct: ByCopy<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step
                 && shadow.writes_pending()
             {
+                if shadow.direct_card() {
+                    direct.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), Vec::new()))
+                        .1.push((*address, *address + *len));
+                    continue;
+                }
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     spans.push((shadow.clone(), *address, *address + *len));
                     spans.len() - 1
@@ -3812,6 +3818,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
                 (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
             }
         }
+    }
+    // Batch refreshes may span the gaps between views. An older flight
+    // keeps its bytes in those gaps: the lists do not read them, so a
+    // mirrorless refresh can leave them alone without waiting.
+    for (shadow, mut ranges) in direct.into_values() {
+        join_ranges(&mut ranges, []);
+        spans.extend(ranges.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
     stale_of(spans)
 }
@@ -7010,7 +7023,13 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
+            let stale = if !behind {
+                Vec::new()
+            } else if direct_mode {
+                stale_under_flights(runs)
+            } else {
+                batch.stale_under_flights()
+            };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &batch.ranges);

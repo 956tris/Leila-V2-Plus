@@ -3642,6 +3642,52 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// For a mirrorless copy, use its partial-span watermark and the journal's
+/// 4 KiB mask. A title write elsewhere in a 64 KiB block does not make a
+/// shader's smaller range stale.
+fn direct_stale_in(
+    base: usize, copied: &[u64], ranged: u64, from: usize, to: usize,
+    written: &[(usize, u64)],
+) -> bool {
+    let mut check = Vec::new();
+    for page in from / PAGE..to.div_ceil(PAGE) {
+        let Some(&taken) = copied.get(page - base) else { continue };
+        let taken = taken.max(ranged);
+        if taken == 0 {
+            return true;
+        }
+        if written.binary_search_by_key(&page, |&(p, _)| p).is_ok_and(|i| written[i].1 > taken) {
+            check.push((page, taken));
+        }
+    }
+    if check.is_empty() {
+        return false;
+    }
+    let parts = crate::watch::parts_written(&check);
+    check.into_iter().zip(parts).any(|((page, _), mask)| {
+        let first = (from.saturating_sub(page * PAGE)) / KERNEL_PAGE;
+        let last = (to - page * PAGE).min(PAGE).div_ceil(KERNEL_PAGE);
+        let touches = ((1u32 << last) - (1u32 << first)) as u16;
+        mask & touches != 0
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirrorless_stale_check_uses_the_written_part_and_the_span_watermark() {
+    // Only the fourth 4 KiB part of an otherwise current 64 KiB block
+    // landed. A disjoint declared GPU range does not need a fence wait.
+    let address = 0x7f31_4c20_0000_usize;
+    let block = address / PAGE;
+    let written_at = address + 3 * KERNEL_PAGE;
+    let (before, _) = crate::watch::landed_beside(&[], &[]);
+    let (now, _) = crate::watch::landed_beside(&[written_at / KERNEL_PAGE], &[]);
+    let written = [(block, now)];
+    assert!(!direct_stale_in(block, &[before], 0, address, address + KERNEL_PAGE, &written));
+    assert!(direct_stale_in(block, &[before], 0, written_at, written_at + 8, &written));
+    assert!(!direct_stale_in(block, &[0], now, written_at, written_at + 8, &written));
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -4612,14 +4658,49 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            self.trace_direct_stale("unwatched", from, to);
             return true;
         }
         let base = start / PAGE;
+        if self.direct_card() {
+            return joined(busy).into_iter().any(|(a, e)| {
+                let Some((_, written)) = crate::watch::writes(a, e, true) else {
+                    self.trace_direct_stale("watch unavailable", a, e);
+                    return true;
+                };
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let ranged = if crate::watch::light() { self.ranged(a, e) } else { 0 };
+                let stale = direct_stale_in(base, &copied, ranged, a, e, &written);
+                if stale {
+                    let first = a / PAGE - base;
+                    let last = e.div_ceil(PAGE) - base;
+                    let uncopied = ranged == 0 && copied.get(first..last).is_some_and(|pages| pages.contains(&0));
+                    self.trace_direct_stale(if uncopied { "first upload" } else { "journal write" }, a, e);
+                }
+                stale
+            });
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
             None => true,
         })
+    }
+
+    fn trace_direct_stale(&self, reason: &'static str, from: usize, to: usize) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.direct_card() && *ON.get_or_init(|| crate::asked_for!("VICTORY_VRAM_STALE_TRACE")) {
+            tracing::info!(
+                reason,
+                frame = crate::frame::current(),
+                copy = self.id,
+                title_start = self.start,
+                title_bytes = self.len,
+                overlap_offset = from - self.start as usize,
+                overlap_bytes = to - from,
+                "mirrorless buffer refresh waits for an older shader write"
+            );
+        }
     }
 
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
@@ -5823,6 +5904,23 @@ impl Shadow {
             *at = (*at).max(now);
         }
         held
+    }
+
+    /// The mirrorless copy is current for the exact slice landed through an alias.
+    pub(crate) fn landed_direct(&self, block: usize, before: u64, now: u64, from: usize, to: usize) {
+        if self.landed(block, before, now) {
+            return;
+        }
+        if crate::watch::light() && crate::watch::block_published(block) {
+            // Unlike a whole-page watermark, this covers only the bytes
+            // that were actually written back through the guarded alias.
+            let lo = from.max(block * PAGE);
+            let hi = to.min((block + 1) * PAGE);
+            if lo < hi {
+                self.ranged.lock().unwrap_or_else(|e| e.into_inner()).record(lo, hi, now);
+                self.ranged_any.store(true, Ordering::Release);
+            }
+        }
     }
 }
 

@@ -34,13 +34,13 @@ fn state(host: &Host) -> &'static Mutex<Readback> {
 }
 
 fn each_piece<'a>(declared: &'a [Declared], mut take: impl FnMut(Piece<'a>)) {
-    for (shadow, ranges) in declared {
+    for (owner, (shadow, ranges)) in declared.iter().enumerate() {
         let start = shadow.span().0;
         let mut joined = Vec::new();
         join_ranges(&mut joined, ranges.iter().copied());
         for (address, end) in joined {
             if address < end {
-                take(Piece { shadow, address, source: address as u64 - start, len: end - address });
+                take(Piece { shadow, owner, address, source: address as u64 - start, len: end - address });
             }
         }
     }
@@ -50,7 +50,7 @@ pub(super) struct Ready {
     list: Prelude,
     slot: super::vram_ring::Slice,
     declared: Vec<Declared>,
-    targets: Vec<(usize, usize)>,
+    targets: Vec<(usize, usize, usize)>,
 }
 
 impl Ready {
@@ -60,8 +60,9 @@ impl Ready {
 
     pub(super) fn land(self) -> u64 {
         let mut offset = 0;
-        for (at, len) in self.targets {
-            put(at, self.slot.mapped().wrapping_add(offset), len);
+        for (owner, at, len) in self.targets {
+            let shadow = self.declared.get(owner).map(|(shadow, _)| shadow.as_ref());
+            put(shadow, at, self.slot.mapped().wrapping_add(offset), len);
             offset += len;
         }
         for (shadow, ranges) in self.declared {
@@ -81,7 +82,7 @@ pub(super) fn assert_title_completion(
     let object = list.1.as_raw() as usize;
     let ready = Ready {
         list, slot, declared: Vec::new(),
-        targets: vec![(title.as_mut_ptr() as usize, title.len())],
+        targets: vec![(0, title.as_mut_ptr() as usize, title.len())],
     };
     let mut completion: u64 = 0;
     assert_ne!(title, expected);
@@ -113,7 +114,7 @@ pub(super) fn record(host: &Host, declared: &[Declared]) -> Result<Option<(Ready
     let named = record_pieces(&list, &slot, &pieces).unwrap_or_else(|error| {
         fail(format_args!("could not record a VRAM-only readback ({error})"))
     });
-    let targets = pieces.iter().map(|piece| (piece.address, piece.len)).collect();
+    let targets = pieces.iter().map(|piece| (piece.owner, piece.address, piece.len)).collect();
     transfer_meter::add(Field::ReadbackBytes, len);
     Ok(Some((Ready { list, slot, declared: declared.to_vec(), targets }, named)))
 }
@@ -132,7 +133,7 @@ pub(super) fn land(host: &Host, declared: &[Declared], submitted: &mut u64) -> u
         let mut source = piece.source;
         while at < end {
             let len = (end - at).min(room);
-            batch.push(Piece { shadow: piece.shadow, address: at, source, len });
+            batch.push(Piece { shadow: piece.shadow, owner: piece.owner, address: at, source, len });
             at += len;
             source += len as u64;
             room -= len;
@@ -157,6 +158,7 @@ pub(super) fn land(host: &Host, declared: &[Declared], submitted: &mut u64) -> u
 
 struct Piece<'a> {
     shadow: &'a crate::shadow::Shadow,
+    owner: usize,
     address: usize,
     source: u64,
     len: usize,
@@ -179,14 +181,64 @@ fn record_pieces(list: &Prelude, slot: &super::vram_ring::Slice, pieces: &[Piece
     }
 }
 
-fn put(at: usize, data: *const u8, len: usize) {
-    // write_mapped leaves uncommitted pages alone; let the journal tell
-    // aliases and other GPU copies what changed.
-    crate::watch::writing(at, len);
-    write_mapped(at as *mut u8, data, len);
+fn put(shadow: Option<&crate::shadow::Shadow>, at: usize, data: *const u8, len: usize) {
+    const BLOCK: usize = 64 << 10;
     const PAGE: usize = 4 << 10;
+    let mut alias_generation = None;
+    let mut echoed = Vec::new();
+    let mut ordinary: Vec<(usize, usize)> = Vec::new();
+    if crate::safecopy::on() && let Some(reading) = crate::watch::title_memory_reading_now() {
+        alias_generation = Some(crate::watch::changes());
+        let through_alias = |at, data, len| {
+            crate::inplace::beside(at, len).is_some_and(|dst| {
+                // SAFETY: the reading guard holds the physical mapping,
+                // and this part of the fenced readback slice is still held.
+                unsafe { crate::safecopy::copy(dst as *mut u8, data, len) }
+            })
+        };
+        if through_alias(at, data, len) {
+            echoed.extend(at / BLOCK..(at + len).div_ceil(BLOCK));
+        } else {
+            // A title's virtually consecutive pages may be scattered
+            // throughout its sections. Find aliases one block at a time.
+            let end = at + len;
+            let mut from = at;
+            while from < end {
+                let to = (from / BLOCK + 1).saturating_mul(BLOCK).min(end);
+                if through_alias(from, data.wrapping_add(from - at), to - from) {
+                    echoed.push(from / BLOCK);
+                } else if let Some((_, last)) = ordinary.last_mut()
+                    && *last == from
+                {
+                    *last = to;
+                } else {
+                    ordinary.push((from, to));
+                }
+                from = to;
+            }
+        }
+        drop(reading);
+    } else {
+        ordinary.push((at, at + len));
+    }
+    for (from, to) in ordinary {
+        crate::watch::writing(from, to - from);
+        write_mapped(from as *mut u8, data.wrapping_add(from - at), to - from);
+    }
     let pages: Vec<_> = (at / PAGE..(at + len).div_ceil(PAGE)).collect();
-    crate::watch::landed_beside(&pages, &[(at, len)]);
+    let (generation, blocks) = crate::watch::landed_beside(&pages, &[(at, len)]);
+    // Other copies and aliases still observe the write. The source copy
+    // can reuse only the ranges delivered without opening title guards.
+    if let Some(shadow) = shadow
+        && !echoed.is_empty()
+        && alias_generation == Some(crate::watch::changes())
+    {
+        for (block, before) in blocks {
+            if echoed.binary_search(&block).is_ok() {
+                shadow.landed_direct(block, before, generation, at, at + len);
+            }
+        }
+    }
 }
 
 impl Readback {
@@ -215,7 +267,7 @@ impl Readback {
         transfer_meter::add(Field::SyncChunks, 1);
         let mut offset = 0;
         for piece in pieces {
-            put(piece.address, slot.mapped().wrapping_add(offset), piece.len);
+            put(Some(piece.shadow), piece.address, slot.mapped().wrapping_add(offset), piece.len);
             offset += piece.len;
         }
         transfer_meter::add(Field::SyncChunkUs, started.elapsed().as_micros() as u64);
