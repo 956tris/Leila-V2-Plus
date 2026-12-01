@@ -12,6 +12,8 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
+#[cfg(test)]
+use crate::shared_memory::Purpose;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -405,7 +407,7 @@ mod tests {
         // SAFETY: the memory above.
         let tiled = unsafe { std::slice::from_raw_parts(at, whole) };
         layout.detile(tiled, 0, 0, &mut expected, pitch, pitch * rows).unwrap();
-        let back = host.read_back_buffer((pitch * rows) as u64).unwrap();
+        let back = host.read_back_buffer((pitch * rows) as u64, Purpose::Readback).unwrap();
         let list = host.new_list().unwrap();
         list.close();
         list.reset();

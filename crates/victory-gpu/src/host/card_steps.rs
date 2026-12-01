@@ -2,6 +2,8 @@
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
+#[cfg(test)]
+use crate::shared_memory::Purpose;
 use std::sync::Arc;
 
 use super::*;
@@ -1337,8 +1339,8 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU
         };
-        let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
-        let (b, b_data) = host.shared_buffer(1 << 16).unwrap();
+        let (a, a_data) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
+        let (b, b_data) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         // SAFETY: mappings of 64 KiB.
         let (a_bytes, b_bytes) =
             unsafe { (std::slice::from_raw_parts_mut(a_data, 1 << 16), std::slice::from_raw_parts_mut(b_data, 1 << 16)) };
@@ -1360,7 +1362,7 @@ mod tests {
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
-        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         // SAFETY: an open list; live buffers.
         unsafe {
             next.list.CopyBufferRegion(&out, 0, &own.between, 1024, 4);
@@ -1429,7 +1431,7 @@ mod tests {
             for (i, b) in title[4000..6000].iter_mut().enumerate() {
                 *b = seed(i);
             }
-            let (upload, data) = host.upload_buffer(4096).unwrap();
+            let (upload, data) = host.upload_buffer(4096, Purpose::Other).unwrap();
             for i in 0..300 {
                 // SAFETY: inside the mapping.
                 unsafe { data.add(i).write(0x80 | (round * 31 + i) as u8) };
@@ -1464,7 +1466,7 @@ mod tests {
             // What depends on them: a copy of the first copy, upload memory
             // filled from that, and the first one's bytes copied over.
             b.defer_copy((start + 1_500_000) as *mut u8, (start + HALF + 600) as *const u8, 700);
-            let (staging, staged) = b.upload(host, 4096).unwrap();
+            let (staging, staged) = b.upload(host, 4096, Purpose::ListUploads).unwrap();
             b.defer_fill_buffer(&staging, staged, (start + 1_500_100) as *const u8, 500);
             b.defer_copy((start + HALF + 300) as *mut u8, (start + 8000) as *const u8, 64);
             b.close();

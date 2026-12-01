@@ -19,6 +19,7 @@ pub(crate) mod ahead;
 #[cfg(windows)]
 pub(crate) mod prep;
 
+use crate::shared_memory::Purpose;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -1346,7 +1347,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let Some((buffer, data)) = list.upload(host, bytes, Purpose::TextureStaging) else {
         return;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
@@ -1412,7 +1413,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let Some((buffer, data)) = list.upload(host, bytes, Purpose::TextureStaging) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
@@ -2397,7 +2398,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         let raw = crate::gpudetile::raw_layout(&layout);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw)?;
         let linear = linear_buffer(host, total)?;
-        let (buffer, data) = host.upload_buffer(raw.bytes)?;
+        let (buffer, data) = host.upload_buffer(raw.bytes, Purpose::TextureStaging)?;
         // SAFETY: the dedicated raw upload has room for the tables.
         unsafe { crate::gpudetile::write_tables(&layout, &raw, data) };
         let gpu = Gpu { linear, detiler, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) };
@@ -2421,7 +2422,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer(total, Purpose::TextureStaging)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -2844,7 +2845,7 @@ mod allocation_costs {
         let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
         let size = layout.size as usize;
         let title: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        let (_buffer, up) = host.upload_buffer(2 * layout.size).unwrap();
+        let (_buffer, up) = host.upload_buffer(2 * layout.size, crate::shared_memory::Purpose::Other).unwrap();
         // SAFETY: the mapping.
         let up = unsafe { std::slice::from_raw_parts_mut(up, 2 * size) };
         let mut read = vec![0u8; size];

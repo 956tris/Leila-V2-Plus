@@ -12,6 +12,7 @@
 //! done on the game's own thread at its next update: the engine lends the menu a function that queues
 //! them ([`provide`]).
 
+use crate::shared_memory::Purpose;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -298,7 +299,7 @@ impl Buffers {
         let (width, height) = size(scale);
         let pitch = (width * pixel(format, TEXT)?.len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes, Purpose::Other)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,

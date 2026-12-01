@@ -5,6 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+use crate::shared_memory::Purpose;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -353,7 +354,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                         None,
                         &mut made,
                     )?;
-                    made.ok_or_else(windows::core::Error::empty)
+                    let made = made.ok_or_else(windows::core::Error::empty)?;
+                    Purpose::Other.buffer(&made, 256);
+                    Ok(made)
                 };
                 let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
                 let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
@@ -1168,20 +1171,18 @@ fn create() -> anyhow::Result<Host> {
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
-        let rtvs: ID3D12DescriptorHeap = device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })
+        let rtvs: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&device, &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: RTV_RING,
+            ..Default::default()
+        })
             .context("CreateDescriptorHeap(RTV)")?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let dsvs: ID3D12DescriptorHeap = device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })
+        let dsvs: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&device, &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: RTV_RING,
+            ..Default::default()
+        })
             .context("CreateDescriptorHeap(DSV)")?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -1825,14 +1826,12 @@ fn plane_pass() -> Option<&'static PlanePass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: plain heap creation and queries.
         unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
+            let views: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: PLANE_VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
                 .ok()?;
             Some(PlanePass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
@@ -2302,12 +2301,12 @@ impl Drop for BudgetSlot {
 impl Budget {
     fn new() -> Option<Budget> {
         if !budget_pack() {
-            let (b, d) = host()?.shared_buffer(BUDGET_SLOT)?;
+            let (b, d) = host()?.shared_buffer(BUDGET_SLOT, Purpose::Indirect)?;
             return Some(Budget::Own(b, d as usize));
         }
         let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         if slabs.1.is_empty() {
-            let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB, Purpose::Indirect)?;
             name(&buffer, || "indirect budgets".into());
             let at = slabs.0.len();
             slabs.0.push((buffer, data as usize));
@@ -2539,7 +2538,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = host.upload_buffer(size, Purpose::ListScratch)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -5334,7 +5333,7 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let (differs, data) = self.shared_buffer(RESULTS, Purpose::Compare).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -5419,7 +5418,9 @@ impl Host {
         let mut whole = std::collections::HashSet::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = self.uav_buffer(bytes)?;
+                Purpose::HashLocal.buffer(&before, bytes);
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -5745,7 +5746,7 @@ impl Host {
         ranges: &[(usize, usize)],
     ) -> ID3D12Resource {
         let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
-        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
+        let (upload, mapped) = self.upload_buffer(bytes as u64, Purpose::Send).unwrap_or_else(|| {
             fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
         });
         let mut offset = 0;
@@ -5971,7 +5972,7 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self.shared_buffer(size, Purpose::Readback).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -6326,7 +6327,7 @@ impl Host {
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = self.shared_buffer(size, Purpose::Readback).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -7535,14 +7536,12 @@ impl Host {
             .get_or_init(|| {
                 // SAFETY: plain 1-descriptor shader-visible heap + null SRV initialization.
                 unsafe {
-                    let heap: ID3D12DescriptorHeap = self
-                        .device
-                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                            NumDescriptors: 1,
-                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                            NodeMask: 0,
-                        })
+                    let heap: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&self.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
                         .ok()?;
                     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
@@ -7569,14 +7568,12 @@ impl Host {
             .get_or_init(|| {
                 // SAFETY: plain 1-descriptor shader-visible sampler heap initialization.
                 unsafe {
-                    let heap: ID3D12DescriptorHeap = self
-                        .device
-                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                            NumDescriptors: 1,
-                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                            NodeMask: 0,
-                        })
+                    let heap: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&self.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
                         .ok()?;
                     let desc = D3D12_SAMPLER_DESC {
                         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -7637,7 +7634,9 @@ impl HostList {
                         )
                         .ok()?;
                 }
-                Some((heap?, back?))
+                let back = back?;
+                Purpose::Readback.buffer(&back, desc.Width);
+                Some((heap?, back))
             })
             .as_ref()
     }
@@ -8617,9 +8616,13 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
-    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn upload(&self, host: &Host, size: u64, purpose: Purpose) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.shared_buffer(size, purpose)?
+        } else {
+            host.upload_buffer(size, purpose)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8649,7 +8652,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = host.upload_buffer(len, Purpose::ListScratch)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -10548,7 +10551,7 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
-    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn read_back_buffer(&self, size: u64, purpose: Purpose) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -10579,7 +10582,11 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                let buffer = buffer?;
+                purpose.buffer(&buffer, desc.Width);
+                Some(buffer)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -10587,7 +10594,7 @@ impl Host {
         }
     }
 
-    pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn upload_buffer(&self, size: u64, purpose: Purpose) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10633,7 +10640,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                purpose.buffer(&buffer, desc.Width);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -10701,7 +10712,7 @@ struct PresentTiming {
 impl PresentTiming {
     fn new(host: &Host) -> Option<Self> {
         const COUNT: u32 = 32;
-        let (buffer, mapped) = host.shared_buffer(u64::from(COUNT) * 8)?;
+        let (buffer, mapped) = host.shared_buffer(u64::from(COUNT) * 8, Purpose::Other)?;
         // SAFETY: read a queue property and allocate a timestamp heap.
         let (frequency, heap) = unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
@@ -11020,6 +11031,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::shared_memory::log();
             if draws > 500.0 {
                 crate::residency::memory_line();
             }
@@ -12108,18 +12120,19 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
-    pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn shared_buffer(&self, size: u64, purpose: Purpose) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::shared()
         {
+            purpose.buffer(&made.0, size);
             return Some(made);
         }
-        self.shared_buffer_now(size)
+        self.shared_buffer_now(size, purpose)
     }
 
     /// [`Host::shared_buffer`], made now.
-    pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn shared_buffer_now(&self, size: u64, purpose: Purpose) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12169,7 +12182,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                purpose.buffer(&buffer, desc.Width);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None

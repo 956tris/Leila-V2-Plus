@@ -171,7 +171,7 @@ fn pass() -> Option<&'static Pass> {
             // SAFETY: the root signature is inside the pixel shader; plain creations and queries.
             unsafe {
                 let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &ps[..])?;
-                let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                let views: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
                     NumDescriptors: VIEWS,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,

@@ -5,6 +5,8 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(test)]
+use crate::shared_memory::Purpose;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -4771,7 +4773,7 @@ mod tests {
                 pattern[row * 256 + b] = (1 + row * 8 + b) as u8;
             }
         }
-        let (upload, data) = host.upload_buffer(2048).unwrap();
+        let (upload, data) = host.upload_buffer(2048, Purpose::Other).unwrap();
         // SAFETY: the buffer's mapping, 2048 bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024);
@@ -4939,7 +4941,7 @@ mod tests {
                 pattern[row * 256 + b] = (1 + row * 4 + b) as u8;
             }
         }
-        let (upload, data) = host.upload_buffer(1024).unwrap();
+        let (upload, data) = host.upload_buffer(1024, Purpose::Other).unwrap();
         // SAFETY: the buffer's mapping, 1024 bytes.
         unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -5135,7 +5137,7 @@ mod tests {
             let at = i / 4 * 256 + i % 4 * 2;
             pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
         }
-        let (upload, data) = host.upload_buffer(1024).unwrap();
+        let (upload, data) = host.upload_buffer(1024, Purpose::Other).unwrap();
         // SAFETY: the buffer's mapping, 1024 bytes.
         unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
         let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {

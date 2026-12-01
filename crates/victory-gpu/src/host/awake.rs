@@ -12,6 +12,8 @@
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
 
+#[cfg(test)]
+use crate::shared_memory::Purpose;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -220,7 +222,7 @@ mod tests {
         let Some((buffer, data)) = host.mapped_card_buffer(4096, true) else {
             return;
         };
-        let (seen, back) = host.shared_buffer(4096).unwrap();
+        let (seen, back) = host.shared_buffer(4096, Purpose::Other).unwrap();
         // SAFETY: mappings of 4096 bytes; a list, a queue and a fence of the
         // test's own, and nothing is read before the copy has run.
         let read = unsafe {

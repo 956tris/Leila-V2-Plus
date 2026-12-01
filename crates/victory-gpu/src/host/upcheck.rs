@@ -21,6 +21,7 @@
 //! The looks cost memory and time (the bytes sent twice more, and each
 //! copy read over the bus at rest): the check is not for runs that are timed.
 
+use crate::shared_memory::Purpose;
 use std::collections::{BTreeMap, HashMap};
 
 use windows::Win32::Foundation::CloseHandle;
@@ -172,9 +173,9 @@ pub(super) fn record(
         return None;
     }
     let pass = pass(host)?;
-    let (bytes, to) = host.shared_buffer(total.min(MOST) as u64)?;
+    let (bytes, to) = host.shared_buffer(total.min(MOST) as u64, Purpose::Readback)?;
     let size = (all.len() as u64 * ANSWER).next_multiple_of(256);
-    let (found, answers) = host.shared_buffer(size)?;
+    let (found, answers) = host.shared_buffer(size, Purpose::Readback)?;
     // SAFETY: mappings of the sizes asked for; an open list, whose compute
     // state is set whole by what follows; live buffers, the ranges in them.
     unsafe {
@@ -545,7 +546,7 @@ fn look(host: &Host) -> Option<u64> {
         return Some(0);
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
-    let (found, answers) = host.shared_buffer(size)?;
+    let (found, answers) = host.shared_buffer(size, Purpose::Readback)?;
     // SAFETY: a mapping of that size.
     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
     run(host, |list| {
@@ -599,7 +600,7 @@ fn look(host: &Host) -> Option<u64> {
     // Per copy, what stands where, of a few pieces.
     const SHOWN: usize = 64;
     let shown = &differs[..differs.len().min(SHOWN)];
-    let (held, data) = host.shared_buffer((SHOWN * PIECE) as u64)?;
+    let (held, data) = host.shared_buffer((SHOWN * PIECE) as u64, Purpose::Readback)?;
     run(host, |list| {
         for (i, d) in shown.iter().enumerate() {
             // SAFETY: an open list; live buffers, the ranges in them.
@@ -675,7 +676,7 @@ mod tests {
     #[test]
     fn private_upload_fallback_snapshots_only_dirty_bytes() {
         let host = host().expect("D3D12 test host");
-        let (dest, mapped) = host.shared_buffer(16).expect("test destination");
+        let (dest, mapped) = host.shared_buffer(16, Purpose::Other).expect("test destination");
         let mut source = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let mut upload = None;
         // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
@@ -779,7 +780,7 @@ mod tests {
 
     /// A shader's stand-in: `bytes` go to offset `at` of the copy.
     fn write(host: &Host, list: &HostList, shadow: &Shadow, at: usize, bytes: &[u8]) {
-        let (upload, data) = host.upload_buffer(bytes.len() as u64).unwrap();
+        let (upload, data) = host.upload_buffer(bytes.len() as u64, Purpose::Other).unwrap();
         // SAFETY: the mapping; an open list and live buffers.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
@@ -792,7 +793,7 @@ mod tests {
 
     /// What the card's side holds, nothing being in the air.
     fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
-        let (held, data) = host.shared_buffer(LEN as u64).unwrap();
+        let (held, data) = host.shared_buffer(LEN as u64, Purpose::Other).unwrap();
         // SAFETY: an open list; live buffers.
         run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
         // SAFETY: the mapping; the copy has run.
@@ -942,7 +943,7 @@ mod tests {
         let (title, start, shadow) = title_of(resource, true, len);
         assert_eq!(shadow.carded(), carded, "where the copy is");
         let slow = Slow::new(host);
-        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         let mut lists = Vec::new();
         const AT: usize = 8192;
         // All there once.
@@ -1027,7 +1028,7 @@ mod tests {
         };
         let buffers: Vec<_> = sizes.iter().enumerate().map(|(i, &n)| title_of(resource + i, i == 0, n)).collect();
         let slow = Slow::new(host);
-        let (out, out_data) = host.shared_buffer(1 << 20).unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 20, Purpose::Other).unwrap();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ resource as u64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -1184,7 +1185,7 @@ mod tests {
             return;
         };
         let (title, start, shadow) = title_of(0x9400, true, LEN);
-        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         let all = host.new_list().unwrap();
         shadow.refresh(&all, start as u64, LEN as u64);
         all.close();

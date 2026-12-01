@@ -78,6 +78,7 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
+use crate::shared_memory::Purpose;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -303,7 +304,7 @@ impl Memory {
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         // Twice the notes a shader knows of: the programs that walk leave
         // theirs in the first half, the builder in the second ([`ready`]).
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 8)?;
+        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 8, Purpose::Readback)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 8) };
@@ -1645,7 +1646,7 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let Some((to, data)) = host.shared_buffer(ARENA, Purpose::Send) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {

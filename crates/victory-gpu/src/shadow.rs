@@ -15,6 +15,7 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+use crate::shared_memory::Purpose;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -224,7 +225,7 @@ impl CardCpu {
         if Self::private_enabled() && let Some(private) = Self::private(size) {
             return Some(private);
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data) = host()?.shared_buffer(size, Purpose::CardCpu)?;
         Some((Self::Shared(buffer), data))
     }
 
@@ -271,6 +272,7 @@ fn buffer_sides(
     size: u64,
     make_card: fn(u64) -> Option<ID3D12Resource>,
     counted: &AtomicU64,
+    fallback: Purpose,
 ) -> Option<(ID3D12Resource, *mut u8, Option<Card>)> {
     let host = host()?;
     if CardCpu::private_enabled() {
@@ -281,12 +283,15 @@ fn buffer_sides(
             counted.fetch_sub(size, Ordering::Relaxed);
             return None;
         }
-        let (buffer, data) = host.shared_buffer(size)?;
+        let (buffer, data) = host.shared_buffer(size, fallback)?;
         return Some((buffer, data, None));
     }
-    let (buffer, data) = host.shared_buffer(size)?;
+    let (buffer, data) = host.shared_buffer(size, fallback)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(Card::new(CardCpu::Shared(buffer), size))),
+        Some(gpu) => {
+            Purpose::CardCpu.buffer(&buffer, size);
+            (gpu, data, Some(Card::new(CardCpu::Shared(buffer), size)))
+        }
         None => (buffer, data, None),
     })
 }
@@ -591,7 +596,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, _) = host.shared_buffer(size, Purpose::TitleBuffers)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -730,7 +735,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
+    let (buffer, _) = host.shared_buffer(size, Purpose::Windows)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -1641,18 +1646,29 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<Vec<DenseSnapshot>> = Mutex::new(Vec::new());
 
 /// The bytes before a flight. Large buffers can span much more address
 /// space than any of their writable views, so reserve the addresses and
 /// commit only blocks that hold a snapshot.
 enum Snapshot {
-    Dense(Vec<u8>),
+    Dense(DenseSnapshot),
     Sparse(SparseSnapshot),
 }
 
 static SNAPSHOT_RESERVED: AtomicU64 = AtomicU64::new(0);
 static SNAPSHOT_COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+struct DenseSnapshot {
+    bytes: Vec<u8>,
+    _charge: Option<crate::shared_memory::Charge>,
+}
+
+impl DenseSnapshot {
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
 
 struct SparseSnapshot {
     base: std::ptr::NonNull<u8>,
@@ -1722,14 +1738,14 @@ impl Snapshot {
 
     fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Dense(bytes) => bytes.as_ptr(),
+            Self::Dense(snapshot) => snapshot.bytes.as_ptr(),
             Self::Sparse(sparse) => sparse.base.as_ptr(),
         }
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
         match self {
-            Self::Dense(bytes) => bytes.as_mut_ptr(),
+            Self::Dense(snapshot) => snapshot.bytes.as_mut_ptr(),
             Self::Sparse(sparse) => sparse.base.as_ptr(),
         }
     }
@@ -1774,7 +1790,7 @@ fn sparse_snapshot_leaves_the_middle_reserved_and_preserves_committed_bytes() {
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
+fn pooled(n: usize) -> DenseSnapshot {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
@@ -1785,9 +1801,13 @@ fn pooled(n: usize) -> Vec<u8> {
         .map(|(i, _)| i);
     let mut v = match fit {
         Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+        None => {
+            let bytes = Vec::with_capacity(n);
+            let charge = crate::shared_memory::Charge::new(Purpose::SnapshotCpu, bytes.capacity() as u64);
+            DenseSnapshot { bytes, _charge: charge }
+        }
     };
-    v.clear();
+    v.bytes.clear();
     v
 }
 
@@ -1808,7 +1828,7 @@ fn snapshots_kept() -> usize {
 /// Returns an idle snapshot to the pool. A small host keeps a smaller set
 /// warm. The largest snapshot can exceed the idle budget on its own, and is
 /// worth keeping while there is commit for it.
-fn give_back(v: Vec<u8>) {
+fn give_back(v: DenseSnapshot) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -1823,7 +1843,7 @@ pub(crate) fn trim_snapshot_pool() {
     trim_snapshots(POOL.lock().unwrap_or_else(|e| e.into_inner()), limit);
 }
 
-fn trim_snapshots(mut pool: std::sync::MutexGuard<'_, Vec<Vec<u8>>>, limit: usize) {
+fn trim_snapshots(mut pool: std::sync::MutexGuard<'_, Vec<DenseSnapshot>>, limit: usize) {
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
@@ -5770,7 +5790,7 @@ mod land_tests {
     /// A copy in the card's memory of title memory at `title` (its card side
     /// is never looked at here), all bytes 0 on the CPU's side.
     fn copy_of(title: usize, len: usize) -> Option<Shadow> {
-        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64, super::Purpose::CardCpu)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
@@ -6262,7 +6282,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, card) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        let (buffer, data, card) = buffer_sides(size, card_for, &CARD_BYTES[0], Purpose::TitleBuffers)?;
         if let Some(card) = &card {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = card.staging.shared() {
@@ -6487,7 +6507,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     BY_ADDRESS[2 * place + 1].fetch_add(len, Ordering::Relaxed);
     let buffer = match on_card {
         Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+        None => host.shared_buffer(len, Purpose::Windows)?.0,
     };
     if let Some(cpu) = staging.shared() {
         crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
@@ -6590,7 +6610,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data, card) = buffer_sides(len, window_card_for, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, card) = buffer_sides(len, window_card_for, &WINDOW_CARD_BYTES, Purpose::Windows)?;
     if let Some(card) = &card {
         window_made(0, len);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
@@ -6671,7 +6691,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256), Purpose::Windows)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };

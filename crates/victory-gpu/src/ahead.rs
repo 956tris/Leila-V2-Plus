@@ -14,6 +14,7 @@
 //! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
 
+use crate::shared_memory::Purpose;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -162,7 +163,7 @@ fn fill() {
             continue;
         }
         if more_shared
-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
+            && let Some((buffer, data)) = host.shared_buffer_now(SIZE, Purpose::Spare)
         {
             SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
         }

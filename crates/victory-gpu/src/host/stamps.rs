@@ -3,6 +3,7 @@
 //! way into memory the PC reads, go ahead of and behind every submission
 //! while the timeline records.
 
+use crate::shared_memory::Purpose;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::Interface;
@@ -110,7 +111,7 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
 
 impl Host {
     fn make_stamps(&self) -> windows::core::Result<Stamps> {
-        let Some((buffer, back)) = self.shared_buffer(16 * MOST as u64) else {
+        let Some((buffer, back)) = self.shared_buffer(16 * MOST as u64, Purpose::Readback) else {
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
         };
         // SAFETY: plain object creation; a fresh mapping of that size.

@@ -10,6 +10,7 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
+use crate::shared_memory::Purpose;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -233,7 +234,7 @@ impl Buffers {
         let (width, height) = size(shape, scale);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes, Purpose::Other)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

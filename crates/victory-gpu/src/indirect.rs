@@ -2539,10 +2539,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let Some((src_buf, src_ptr)) = host.shared_buffer(256 << 10) else {
+        let Some((src_buf, src_ptr)) = host.shared_buffer(256 << 10, crate::shared_memory::Purpose::Other) else {
             return;
         };
-        let Some((count_buf, count_ptr)) = host.shared_buffer(256) else {
+        let Some((count_buf, count_ptr)) = host.shared_buffer(256, crate::shared_memory::Purpose::Other) else {
             return;
         };
         // SAFETY: mapped host buffers.
@@ -2748,13 +2748,13 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // threads), then one of 32 groups (2,048 threads): together exactly
         // the budget, so the small record after them does not fit whether
         // or not a record that does not fit takes the rest (`rest`).
-        let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
+        let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE), crate::shared_memory::Purpose::Other) else {
             return;
         };
-        let Some((small, small_ptr)) = host.shared_buffer(u64::from(STRIDE)) else {
+        let Some((small, small_ptr)) = host.shared_buffer(u64::from(STRIDE), crate::shared_memory::Purpose::Other) else {
             return;
         };
-        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256, crate::shared_memory::Purpose::Other) else {
             return;
         };
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
@@ -2938,7 +2938,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let mut sources = Vec::new();
         for groups in windows {
             let total = groups.len() * STEP as usize;
-            let Some((buffer, ptr)) = host.shared_buffer(total as u64) else {
+            let Some((buffer, ptr)) = host.shared_buffer(total as u64, crate::shared_memory::Purpose::Other) else {
                 return;
             };
             let mut bytes = vec![0xffu8; total];
@@ -2952,7 +2952,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, total) };
             sources.push(buffer);
         }
-        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256, crate::shared_memory::Purpose::Other) else {
             return;
         };
         let expected: u32 = windows.iter().flat_map(|g| g.iter()).sum();
@@ -3278,7 +3278,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let signature = one_argument(&host.device, 2, 12);
         let mut sources = Vec::new();
         for first in [1u32, 100] {
-            let Some((buffer, ptr)) = host.shared_buffer(1024) else {
+            let Some((buffer, ptr)) = host.shared_buffer(1024, crate::shared_memory::Purpose::Other) else {
                 return;
             };
             for i in 0..16u32 {
@@ -3289,7 +3289,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             sources.push(buffer);
         }
-        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256, crate::shared_memory::Purpose::Other) else {
             return;
         };
         // SAFETY: a live buffer.
@@ -3343,7 +3343,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
         let one = one_argument(&host.device, 2, 12);
         let joined = one_argument(&host.device, 2, batch::SLOT);
-        let Some((source, ptr)) = host.shared_buffer(1024) else {
+        let Some((source, ptr)) = host.shared_buffer(1024, crate::shared_memory::Purpose::Other) else {
             return;
         };
         // Dispatch records 32 bytes apart, of 1 to 8 groups.
@@ -3353,7 +3353,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 unsafe { ptr.cast::<u32>().add(i as usize * 8 + w).write_volatile(word) };
             }
         }
-        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256, crate::shared_memory::Purpose::Other) else {
             return;
         };
         // SAFETY: a live buffer; the mapping holds 256 bytes and nothing runs.

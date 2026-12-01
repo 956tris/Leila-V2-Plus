@@ -19,6 +19,7 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 
+use crate::shared_memory::Purpose;
 use super::*;
 use crate::shadow::Shadow;
 
@@ -154,7 +155,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => host.upload_buffer(size, Purpose::Send)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {

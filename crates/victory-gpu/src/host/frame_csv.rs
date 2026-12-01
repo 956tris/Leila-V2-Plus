@@ -23,7 +23,9 @@
 //! free physical memory) are read once a second and repeated between: two
 //! kernel calls a second, not a frame (a frame costs about a microsecond
 //! here, a dozen loads and one line into a buffer). The file is flushed
-//! every second and when the meter goes.
+//! every second and when the meter goes. `shared_gpu_alloc_mb` is the
+//! live system-memory allocation total in MiB, sampled every second with
+//! `VICTORY_SHARED_MEMORY_STATS=1` and omitted when accounting is off.
 //!
 //! `t_s` is seconds since the device was made, the clock the timeline and
 //! the recorder's triggers count from, so a start time read off this file
@@ -74,8 +76,8 @@ pub(super) struct FrameCsv {
     was: Counters,
     presents: u64,
     flushed: Instant,
-    /// Memory, as of `sampled`: private MB, free MB.
-    memory: (f64, f64),
+    /// Memory, as of `sampled`: private MiB, free MiB, shared GPU allocations.
+    memory: (f64, f64, Option<f64>),
     sampled: Instant,
 }
 
@@ -100,7 +102,8 @@ impl FrameCsv {
             }
         };
         let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
-        if writeln!(out, "{HEADER}").is_err() {
+        let shared_header = if crate::shared_memory::on() { ",shared_gpu_alloc_mb" } else { "" };
+        if writeln!(out, "{HEADER}{shared_header}").is_err() {
             return None;
         }
         tracing::info!(file = %path.display(), "a line for every frame (VICTORY_FRAME_CSV)");
@@ -137,7 +140,7 @@ impl FrameCsv {
         let mb = |i: usize| grew[i] as f64 / 1e6;
         let interval = f64::from(interval_ms);
         self.line.clear();
-        let _ = writeln!(
+        let _ = write!(
             self.line,
             "{},{:.3},{interval:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.0},{:.0}",
             self.presents,
@@ -159,6 +162,10 @@ impl FrameCsv {
             self.memory.0,
             self.memory.1,
         );
+        if let Some(shared) = self.memory.2 {
+            let _ = write!(self.line, ",{shared:.2}");
+        }
+        self.line.push('\n');
         if self.out.write_all(self.line.as_bytes()).is_err() {
             // A full disk must not slow the run: nothing more is written.
             self.line.clear();
@@ -183,8 +190,8 @@ impl Drop for FrameCsv {
     }
 }
 
-/// The process' private (committed) MB and the PC's free physical MB.
-fn sample_memory() -> (f64, f64) {
+/// The process' private (committed) MiB, free physical MiB and GPU allocation MiB.
+fn sample_memory() -> (f64, f64, Option<f64>) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -203,6 +210,7 @@ fn sample_memory() -> (f64, f64) {
     (
         if ok { c.PagefileUsage as f64 / 1048576.0 } else { 0.0 },
         if free { m.ullAvailPhys as f64 / 1048576.0 } else { 0.0 },
+        crate::shared_memory::shared_mb(),
     )
 }
 

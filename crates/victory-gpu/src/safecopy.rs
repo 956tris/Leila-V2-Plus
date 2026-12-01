@@ -11,6 +11,8 @@
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
 
+#[cfg(test)]
+use crate::shared_memory::Purpose;
 use std::sync::OnceLock;
 
 std::arch::global_asm!(
@@ -743,7 +745,7 @@ mod tests {
         const N: usize = 128 << 20;
         let from = Pages::new(N);
         from.fill();
-        let (_buffer, shared) = host.shared_buffer(N as u64).expect("a shared buffer");
+        let (_buffer, shared) = host.shared_buffer(N as u64, Purpose::Other).expect("a shared buffer");
         let plain = Pages::new(N);
         plain.fill();
         for (what, to) in [("a buffer the card reads", shared), ("plain memory", plain.0)] {

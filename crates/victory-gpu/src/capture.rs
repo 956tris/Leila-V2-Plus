@@ -3,6 +3,7 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
 
+use crate::shared_memory::Purpose;
 use std::path::PathBuf;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -330,6 +331,7 @@ fn read_back_of(
             )
             .ok()?;
         let buffer = buffer?;
+        Purpose::Readback.buffer(&buffer, desc.Width);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -822,6 +824,7 @@ pub(crate) fn probe(
             )
             .ok()?;
         let buffer = buffer?;
+        Purpose::Readback.buffer(&buffer, desc.Width);
         for i in 0..GRID * GRID {
             let (x, y) = (
                 (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),

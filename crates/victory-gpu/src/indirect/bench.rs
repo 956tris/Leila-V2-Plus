@@ -6,6 +6,7 @@
 //! `cargo test -p victory-gpu --release --lib indirect::bench -- --ignored --nocapture`.
 //! It needs no title files: the draws are tiny triangles of ours.
 
+use crate::shared_memory::Purpose;
 use super::*;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -294,7 +295,7 @@ fn bench_indirect_draw_barriers() {
         device.CreateRenderTargetView(&target, None, rtv);
 
         // The title's records: three vertices, one instance, 32 bytes apart.
-        let (src, src_ptr) = host.shared_buffer(u64::from(DRAWS * STEP)).unwrap();
+        let (src, src_ptr) = host.shared_buffer(u64::from(DRAWS * STEP), Purpose::Other).unwrap();
         for i in 0..DRAWS as usize {
             let words = [3u32, 1, 0, 0];
             std::ptr::copy_nonoverlapping(
@@ -303,7 +304,7 @@ fn bench_indirect_draw_barriers() {
                 16,
             );
         }
-        let (budget, budget_ptr) = host.shared_buffer(256).unwrap();
+        let (budget, budget_ptr) = host.shared_buffer(256, Purpose::Other).unwrap();
         let budget_gpu = budget.GetGPUVirtualAddress();
         // The same words in the card's own memory (zeroed when made; the
         // runs below charge far less than the budget).

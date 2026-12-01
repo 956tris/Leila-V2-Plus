@@ -329,7 +329,7 @@ mod tests {
         let card_us = t.elapsed().as_micros() as f64 / N as f64;
         let after = used();
         let t = std::time::Instant::now();
-        let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16)).collect();
+        let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16, crate::shared_memory::Purpose::Other)).collect();
         let pc_us = t.elapsed().as_micros() as f64 / N as f64;
         println!(
             "{N} buffers of 64 KiB: on the card {card_us:.0} us each, {} MB of its memory; in the PC's memory {pc_us:.0} us each",

@@ -5,6 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+use crate::shared_memory::Purpose;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -435,7 +436,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
-            let (from, data) = host.upload_buffer(256)?;
+            let (from, data) = host.upload_buffer(256, Purpose::DescriptorData)?;
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
@@ -2193,16 +2194,12 @@ pub(crate) fn probe_view_limit() {
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
-            // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
+            let made: windows::core::Result<ID3D12DescriptorHeap> = crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            });
             made.is_ok()
         };
         let twins = raw_twins() && fits(2 * RAW_TWINS);
@@ -2287,16 +2284,12 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
-            // SAFETY: plain heap creation.
-            unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            }
+            crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
@@ -2356,7 +2349,7 @@ impl HostHeap {
         let strides = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
+                let (buffer, data) = host.upload_buffer(bytes, Purpose::DescriptorData)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
@@ -2433,7 +2426,7 @@ impl HostHeap {
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
-                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
                     NumDescriptors: BLOCK,
                     ..Default::default()
@@ -4581,14 +4574,11 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
             }
             let host = host()?;
             let make = |kind: D3D12_DESCRIPTOR_HEAP_TYPE| -> Option<ID3D12DescriptorHeap> {
-                // SAFETY: plain heap creation.
-                unsafe {
-                    host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: 2 * THREADS,
-                        ..Default::default()
-                    })
-                }
+                crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 2 * THREADS,
+                    ..Default::default()
+                })
                 .inspect_err(|e| tracing::warn!(error = %e, "no heap to make views in: they are made in place"))
                 .ok()
             };
@@ -6039,7 +6029,7 @@ mod tests {
 
         let Some(h) = host() else { return };
         let Some(heap) = HostHeap::new(false, 4) else { return };
-        let (buffer, _) = h.upload_buffer(256).expect("host buffer for eviction test");
+        let (buffer, _) = h.upload_buffer(256, Purpose::DescriptorData).expect("host buffer for eviction test");
         let raw = buffer.as_raw() as usize;
         let planned = super::super::EvictionSlot { heap: 0, heap_id: heap.id(), index: 0, key: 1 };
         heap.keep(0, Some(buffer.clone()));
@@ -6201,13 +6191,11 @@ mod tests {
         let Some(host) = host() else { return };
         // SAFETY: plain heap creation and queries.
         unsafe {
-            let heap: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 1,
-                    ..Default::default()
-                })
+            let heap: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
                 .unwrap();
             let at = heap.GetCPUDescriptorHandleForHeapStart();
             let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
@@ -6393,7 +6381,7 @@ mod tests {
         let alive = || unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
         // Made first: an allocation that fails on a removed device must not
         // end the test early.
-        let (buffer, _) = host.upload_buffer(1 << 20).expect("an upload buffer");
+        let (buffer, _) = host.upload_buffer(1 << 20, Purpose::Other).expect("an upload buffer");
         let memory = vec![0u8; 2 << 20];
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         for size in [969_472u32, 896_256] {
@@ -6474,7 +6462,7 @@ mod tests {
         };
         assert_ne!(a.ptr, b.ptr);
         assert_ne!(Some(a.ptr), std::thread::spawn(|| staged(false, 0).map(|h| h.ptr)).join().unwrap());
-        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let (buffer, _) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         let index = heap.dynamic(1).unwrap();
         let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let mut bytes = [0u8; 32];
@@ -6497,7 +6485,7 @@ mod tests {
         let (Some(host), Some(at)) = (host(), staged(false, 1)) else {
             return; // no host GPU here
         };
-        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let (buffer, _) = host.shared_buffer(1 << 16, Purpose::Other).unwrap();
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -7402,13 +7390,11 @@ impl ListViews {
         let host = host()?;
         // SAFETY: plain object creation.
         unsafe {
-            let heap: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: Self::SLOTS,
-                    ..Default::default()
-                })
+            let heap: ID3D12DescriptorHeap = crate::shared_memory::descriptor_heap(&host.device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: Self::SLOTS,
+                ..Default::default()
+            })
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
