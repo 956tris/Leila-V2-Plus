@@ -3840,11 +3840,14 @@ pub(crate) fn windows() -> [u64; 3] {
 /// bytes (they stay until the title writes the slot again); the windows a
 /// list or a pass over the heap holds and their bytes; the windows asked
 /// for without a length (root views, which keep the 4 MiB grid) and their
-/// bytes; and the window grid in bytes ([`window`]).
-#[cfg(feature = "diagnostics")]
+/// bytes; and the window grid in bytes ([`window`]). In every build: the
+/// shared-memory census (`crate::shared_memory`, `VICTORY_SHARED_MEMORY_STATS`)
+/// prints it beside the windows' live bytes, to say how much of the windows'
+/// 2.9 GB of system memory (2026-12-01, the opening cutscene) is ever read.
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    // (Readers share the lock: the windows are only looked at here.)
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;

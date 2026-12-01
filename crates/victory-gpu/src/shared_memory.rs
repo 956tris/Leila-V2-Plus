@@ -318,12 +318,26 @@ pub(crate) fn log() {
     let [allocators, lists, allocators_made, lists_made] = commands();
     let pipelines = OBJECTS[ObjectKind::Pipeline as usize].load(Ordering::Relaxed);
     let [trimmed_list, trimmed_prelude] = crate::host::ALLOCATOR_TRIMS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    // How much of the windows is ever read: their pages ever copied from
+    // title memory, the windows a slot or a list still holds, and those made
+    // for asks without a length (root views, on the 4 MiB grid).
+    let w = crate::shadow::window_use();
     tracing::info!(
         dxgi_nonlocal_mib = ?dxgi,
         "shared GPU memory by purpose (MiB): {line} card_cpu_private={private_mirror:.2} \
          allocators_live={allocators} command_lists_live={lists} allocators_created={allocators_made} \
          command_lists_created={lists_made} title_psos_live={pipelines} \
-         list_allocator_trims={trimmed_list} prelude_allocator_trims={trimmed_prelude}"
+         list_allocator_trims={trimmed_list} prelude_allocator_trims={trimmed_prelude} \
+         windows_pages_copied={:.2} windows_slot_held={}/{:.2} windows_list_held={}/{:.2} \
+         windows_unsized={}/{:.2} window_grid_kib={}",
+        w[0] as f64 / MIB,
+        w[1],
+        w[2] as f64 / MIB,
+        w[3],
+        w[4] as f64 / MIB,
+        w[5],
+        w[6] as f64 / MIB,
+        w[7] >> 10,
     );
 }
 

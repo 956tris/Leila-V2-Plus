@@ -2181,12 +2181,16 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played. In
+/// every build, not only diagnostics ones: the device resets players hit
+/// (2026-12-01, RX 6700 XT, `DXGI_ERROR_DEVICE_RESET` once at a cutscene
+/// skip and once 52 minutes into play, no Windows TDR event either time)
+/// came in release builds, where nothing said which allocation the card
+/// faulted in. With this on, the loss line names it (resources are named
+/// whenever this is on, `name_it`).
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
