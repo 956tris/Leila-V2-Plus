@@ -3946,6 +3946,12 @@ impl Shadow {
     /// section, `bias` the range's byte offset in it. Everything that reads
     /// the buffer at a title address goes through [`Shadow::offset`] or
     /// [`Shadow::gpu`], which add it.
+    /// Whether it is title memory in place through a committed section
+    /// (`crate::uma`).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.uma
+    }
+
     fn placed_by_uma(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         let mut shadow = Shadow::placed(placed, start, len, window);
         shadow.uma = true;

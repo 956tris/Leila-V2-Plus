@@ -273,10 +273,155 @@ pub(crate) fn forget(section: usize) {
     }
 }
 
+// The in-flight hold.
+//
+// A copy keeps the bytes as they were when its submission was made; title
+// memory in place is read by the card when the card runs the submission,
+// which with the relay (`VICTORY_RELAY`) is a frame or more later. The title
+// does not wait for that: it has already written the next frame's bytes into
+// the same pages by then. Seen in the opening cutscene (2026-12-01, RX 6700
+// XT): the window behind the girl in the "PROLOGUE" shot drew flat orange
+// with `VICTORY_UMA=1`, and right with every submission waited for
+// (`VICTORY_RELAY=0`), which halved the frame rate (13.4 to 6.4 fps median).
+//
+// So the console's rule is kept where it is needed: the pages a submission
+// reads in place are guarded (`crate::watch::writes`, as a copy that takes
+// them guards them) and held at the submission's fence value; the title's
+// first write to such a page faults, and the fault waits for the card to
+// reach that value ([`hold_wait`]) before the write goes on. Pages are held
+// by physical page (section and offset), since the title writes one view of
+// a page while the card reads another, and the guards make every view of it
+// read-only. A submission already given a fence value never waits on the
+// CPU (the runtime holds a list that waits on a title value back before it
+// is sent), so a held write cannot wait for itself; the wait is bounded
+// anyway (`VICTORY_UMA_HOLD_MS`, 100), and a write let through counts.
+// `VICTORY_UMA_HOLD=0`: no hold, as before.
+
+/// Whether pages read in place are held ([`on`] and `VICTORY_UMA_HOLD` not 0).
+pub(crate) fn holding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_UMA_HOLD").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_UMA_HOLD_MS`: the longest a held write waits (100; 1 to 5,000).
+fn hold_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_UMA_HOLD_MS").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(100, |ms| ms.clamp(1, 5000)))
+}
+
+/// Held pages, by section and the page's byte offset in it: the fence value
+/// the card must reach before the title writes the page again.
+static HELD: std::sync::RwLock<Option<std::collections::HashMap<(usize, u64), u64>>> = std::sync::RwLock::new(None);
+/// Whether [`HELD`] has anything (a fault looks here first, without a lock).
+static ANY_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: pages held at submissions, writes that found their
+/// page held and waited, nanoseconds waited, writes let through at the end
+/// of the wait.
+static HOLDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The 64 KiB pages of `ranges` (title addresses), as (section, offset) where
+/// they are one view of a section's page.
+fn pages_of(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    for &(at, len) in ranges {
+        let first = at as u64 & !(K64 - 1);
+        let end = (at as u64).saturating_add(len.max(1) as u64).next_multiple_of(K64);
+        let mut block = first;
+        while block < end {
+            if let Cover::Run(section, offset) = crate::inplace::cover(block as usize, K64 as usize) {
+                out.push((section, offset));
+            }
+            block += K64;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// At a submission given fence value `fence`: the title memory in place it
+/// reads (`ranges`: title addresses and bytes) is held until the card has
+/// run it. Held first, guarded after: a write between the two meets the hold
+/// and a page already open, and goes on (the guard then takes it as written,
+/// as for a copy).
+pub(crate) fn hold(ranges: &[(usize, usize)], fence: u64) {
+    if ranges.is_empty() {
+        return;
+    }
+    let pages = pages_of(ranges);
+    if pages.is_empty() {
+        return;
+    }
+    let reached = crate::host::host().map_or(0, |host| host.fence_completed());
+    {
+        let mut held = HELD.write().unwrap_or_else(|e| e.into_inner());
+        let held = held.get_or_insert_with(Default::default);
+        if held.len() > 1 << 16 {
+            held.retain(|_, until| *until > reached);
+        }
+        for page in &pages {
+            let until = held.entry(*page).or_insert(0);
+            *until = (*until).max(fence);
+        }
+        ANY_HELD.store(!held.is_empty(), Ordering::Release);
+    }
+    HOLDS[0].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    for &(at, len) in ranges {
+        // Guarded as a copy that takes the range is: what was written since
+        // the last asking is noted first, so no other copy misses it.
+        let _ = crate::watch::writes(at, at.saturating_add(len), true);
+    }
+}
+
+/// A write of the title's faulted at `at` (`crate::watch`, before the page is
+/// opened): if the page is held for a fence value the card has not reached,
+/// waits for it, at most [`hold_ms`]. No lock of ours is held here.
+pub(crate) fn hold_wait(at: usize) {
+    if !ANY_HELD.load(Ordering::Acquire) {
+        return;
+    }
+    let block = at & !(K64 as usize - 1);
+    let Cover::Run(section, offset) = crate::inplace::cover(block, K64 as usize) else {
+        return;
+    };
+    let until = {
+        let held = HELD.read().unwrap_or_else(|e| e.into_inner());
+        match held.as_ref().and_then(|h| h.get(&(section, offset))) {
+            Some(&until) => until,
+            None => return,
+        }
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if host.fence_completed() >= until {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let reached = host.wait_fence_for(until, hold_ms());
+    HOLDS[1].fetch_add(1, Ordering::Relaxed);
+    HOLDS[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if !reached {
+        HOLDS[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// For the frame-rate line, with [`on`].
 pub(crate) fn log(_frames: f64) {
     if !on() {
         return;
+    }
+    if holding() {
+        let h: Vec<u64> = HOLDS.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
+        tracing::info!(
+            "title memory in place, held while the card reads it (VICTORY_UMA_HOLD): since the last line {} pages held at submissions, {} writes waited \
+             ({:.1} ms in all), {} let through after {} ms",
+            h[0],
+            h[1],
+            h[2] as f64 / 1e6,
+            h[3],
+            hold_ms(),
+        );
     }
     let written = [STATS[12].swap(0, Ordering::Relaxed), STATS[13].swap(0, Ordering::Relaxed)];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();

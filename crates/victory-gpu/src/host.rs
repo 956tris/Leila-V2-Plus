@@ -1195,6 +1195,44 @@ fn create() -> anyhow::Result<Host> {
 }
 
 impl Host {
+    /// The value the card has reached on the host fence (`u64::MAX` once
+    /// the device is lost).
+    pub(crate) fn fence_completed(&self) -> u64 {
+        // SAFETY: a plain query of our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Waits at most `ms` milliseconds for the card to reach `value` on the
+    /// host fence; whether it did. With an event of the calling thread's own
+    /// (made once per thread and kept), never the submission lock's `event`,
+    /// and no lock of ours held: safe from a fault handler (`crate::uma`).
+    pub(crate) fn wait_fence_for(&self, value: u64, ms: u32) -> bool {
+        thread_local! {
+            static EVENT: std::cell::Cell<Option<HANDLE>> = const { std::cell::Cell::new(None) };
+        }
+        if self.fence_completed() >= value {
+            return true;
+        }
+        let event = match EVENT.get() {
+            Some(event) => event,
+            None => {
+                // SAFETY: a plain auto-reset event, unnamed.
+                let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                    return false;
+                };
+                EVENT.set(Some(event));
+                event
+            }
+        };
+        // SAFETY: our fence; the event is this thread's own and never closed.
+        if unsafe { self.fence.SetEventOnCompletion(value, event) }.is_err() {
+            return false;
+        }
+        // SAFETY: as above.
+        let status = unsafe { WaitForSingleObject(event, ms) };
+        status == WAIT_OBJECT_0 || self.fence_completed() >= value
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -7058,6 +7096,23 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            // Title memory in place that this submission reads is held
+            // against the title's writes until the card has run it
+            // (`crate::uma::hold`): a copy would have kept the bytes as they
+            // were at the submission, the title's own pages do not.
+            if crate::uma::holding() {
+                let mut read = Vec::new();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.is_uma()
+                        {
+                            read.push((*address, *len));
+                        }
+                    }
+                }
+                crate::uma::hold(&read, *submitted);
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);

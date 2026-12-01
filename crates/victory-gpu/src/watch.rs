@@ -3188,6 +3188,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A title write to a page the card still reads in place waits for
+        // the card first (`crate::uma::hold`); no lock of ours is held here.
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            crate::uma::hold_wait(at);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
