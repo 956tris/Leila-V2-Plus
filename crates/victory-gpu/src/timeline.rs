@@ -1,5 +1,6 @@
 //! Diagnostics: a timeline of a few frames. `VICTORY_TIMELINE=<file>` writes
-//! one, from the first present after `VICTORY_TIMELINE_AT` seconds (60) on
+//! one, from the first present after `VICTORY_TIMELINE_AT` seconds (60; since
+//! the device was made, as in `VICTORY_FRAME_CSV`'s `t_s`) on
 //! and for `VICTORY_TIMELINE_FRAMES` frames (3);
 //! `VICTORY_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
 //! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for

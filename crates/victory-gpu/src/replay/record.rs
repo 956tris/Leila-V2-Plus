@@ -85,6 +85,68 @@ fn parse_at(text: &str) -> At {
     }
 }
 
+/// A frame the recorder is asked to arm at (`request`), taken by the next
+/// present the recorder sees while it waits.
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Asks the recorder, while it waits, to arm at its next present, as the
+/// trigger file `go` does (whoever notices the moment: the frame meter, for
+/// `VICTORY_RECORD_SLOW_MS`).
+pub fn request() {
+    REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`request`] was called since the last time it was asked.
+pub(super) fn requested() -> bool {
+    REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// `VICTORY_RECORD_SLOW_MS=<ms>` and `VICTORY_RECORD_SLOW_AFTER=<s>` (20),
+/// read once: the interval between presents that arms the recorder, and the
+/// seconds after the device was made before it may. A cutscene that swings
+/// between 10 fps and 1 fps has no moment worth a `VICTORY_RECORD_AT` fixed
+/// beforehand; the frame itself is what is wanted, and the run's own frame
+/// meter knows it.
+fn slow_trigger() -> Option<(f64, f64)> {
+    static SLOW: OnceLock<Option<(f64, f64)>> = OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok());
+        let ms = number("VICTORY_RECORD_SLOW_MS").filter(|ms| *ms > 0.0)?;
+        Some((ms, number("VICTORY_RECORD_SLOW_AFTER").unwrap_or(20.0)))
+    })
+}
+
+/// A frame was presented, `interval_ms` after the one before with `draws`
+/// draws in it (the frame meter's, every present). The first whose interval
+/// went over `VICTORY_RECORD_SLOW_MS`, after `VICTORY_RECORD_SLOW_AFTER`
+/// seconds and with over 500 draws (the title's menus and loading screens
+/// are slow and draw nothing), asks the recorder to arm: one capture a run,
+/// as with every trigger.
+pub(crate) fn slow_frame(present: u64, interval_ms: f32, draws: u64) {
+    static TRIGGERED: AtomicBool = AtomicBool::new(false);
+    let Some(r) = recorder() else {
+        return;
+    };
+    let Some((slow_ms, after)) = slow_trigger() else {
+        return;
+    };
+    if f64::from(interval_ms) <= slow_ms || draws <= 500 || TRIGGERED.load(Ordering::Relaxed) {
+        return;
+    }
+    let seconds = r.began.elapsed().as_secs_f64();
+    if seconds < after || TRIGGERED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!(
+        present,
+        interval_ms = format_args!("{interval_ms:.1}"),
+        seconds = format_args!("{seconds:.1}"),
+        draws,
+        "frame recorder: a slow frame (over VICTORY_RECORD_SLOW_MS), the next frame arms it"
+    );
+    request();
+}
+
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

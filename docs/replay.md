@@ -15,6 +15,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | `VICTORY_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside the repository) |
 | `VICTORY_RECORD_AT=<seconds>` or `f<frame>` | when: seconds after the device was made, or a number of presents. Unset: only the trigger file |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
+| `VICTORY_RECORD_SLOW_MS=<ms>`, `VICTORY_RECORD_SLOW_AFTER=<s>` (20) | when: the first present whose interval from the one before was over `<ms>`, at least `<s>` seconds after the device was made and with over 500 draws in it, arms the recorder (the frame meter calls `record::request`); for a run whose slow moment is not known beforehand. `VICTORY_FRAME_CSV=<file>` (any build) has a line per frame of the run to find them in |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 

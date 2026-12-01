@@ -452,10 +452,10 @@ fn keep(frames: [usize; DEPTH]) -> u32 {
 /// What was asked for.
 struct Asked {
     file: std::path::PathBuf,
-    /// Seconds after which a recording begins, for each.
+    /// Seconds after the device was made ([`crate::host::since_device_made`],
+    /// the clock of `VICTORY_FRAME_CSV`) after which a recording begins, for each.
     after: Vec<f64>,
     frames: u64,
-    started: std::time::Instant,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -491,7 +491,6 @@ fn asked() -> Option<&'static Asked> {
                 file: file.into(),
                 after,
                 frames: frames.clamp(1, 60),
-                started: std::time::Instant::now(),
             })
         })
         .as_ref()
@@ -530,7 +529,7 @@ pub(crate) fn presented() {
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+    if stage.writing || crate::host::since_device_made() < after {
         return;
     }
     if !stage.ready {

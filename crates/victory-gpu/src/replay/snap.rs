@@ -135,7 +135,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                 At::Frame(f) => presents >= f,
                 At::Trigger => false,
             };
-            if due || r.settings.folder.join("go").exists() {
+            if due || super::record::requested() || r.settings.folder.join("go").exists() {
                 tracing::info!(presents, "frame recorder: lists are recorded from now on");
                 r.arm(true);
                 phase.stage = Stage::Armed(presents);

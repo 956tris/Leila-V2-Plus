@@ -681,6 +681,21 @@ pub(crate) fn now_us() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
+static DEVICE_MADE: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// The host device was made: the clock the frame csv, the timeline and the
+/// recorder's triggers count seconds from (the timeline counted from its own
+/// first call, some seconds before the device in a run, so a time read off
+/// the csv of another run was not the timeline's).
+pub(crate) fn device_made() {
+    let _ = DEVICE_MADE.set(std::time::Instant::now());
+}
+
+/// Seconds since [`device_made`] (since this call, if it never was).
+pub(crate) fn since_device_made() -> f64 {
+    DEVICE_MADE.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
 /// The calling thread, as the log's other lines name threads.
 pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
@@ -1078,6 +1093,7 @@ fn create() -> anyhow::Result<Host> {
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
         require_direct_heaps(&device);
+        device_made();
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -4773,6 +4789,7 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+mod frame_csv;
 mod lazy;
 pub(crate) mod leila;
 mod menu;
@@ -10809,6 +10826,14 @@ struct Meter {
     /// the last frame-rate line, in ms: what the average hides (stutter).
     last: std::time::Instant,
     intervals: Vec<f32>,
+    /// Draws counted as of the last present (`drawn` is as of the last
+    /// line): this frame's are the difference.
+    drawn_last: u64,
+    /// The present's number, for the slow-frame trigger's log.
+    #[cfg(feature = "diagnostics")]
+    presents: u64,
+    /// A line for every frame (`VICTORY_FRAME_CSV`).
+    csv: Option<frame_csv::FrameCsv>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -10825,6 +10850,10 @@ impl Meter {
             logged: now,
             last: now,
             intervals: Vec::with_capacity(512),
+            drawn_last: crate::draw::drawn(),
+            #[cfg(feature = "diagnostics")]
+            presents: 0,
+            csv: frame_csv::FrameCsv::from_env(),
             caption: None,
         }
     }
@@ -10846,8 +10875,23 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        let interval_ms = (now - self.last).as_secs_f32() * 1000.0;
+        self.intervals.push(interval_ms);
         self.last = now;
+        let drawn_now = crate::draw::drawn();
+        let frame_draws = drawn_now.saturating_sub(self.drawn_last);
+        self.drawn_last = drawn_now;
+        if let Some(csv) = &mut self.csv {
+            csv.frame(interval_ms, drawn_now, now);
+        }
+        // A frame that took too long arms the frame recorder (`VICTORY_RECORD_SLOW_MS`).
+        #[cfg(feature = "diagnostics")]
+        {
+            self.presents += 1;
+            crate::replay::record::slow_frame(self.presents, interval_ms, frame_draws);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = frame_draws;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -10892,6 +10936,10 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
+        if let Some(csv) = &mut self.csv {
+            // Every counter it follows has been taken now.
+            csv.reset();
+        }
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
