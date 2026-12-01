@@ -420,6 +420,10 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Made with `SEC_COMMIT` ([`uma`]): every page is committed already, so
+    /// [`commit`] is not asked again (the bits below still say which pages
+    /// were shown or written, which [`arrange`] reads as "not fresh").
+    whole: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -464,7 +468,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -492,7 +496,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !self.whole && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -736,6 +740,72 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_UMA=1` (off by default): the title's physical pages are made as
+/// committed sections, in chunks ([`uma_chunk_pages`]), so that the GPU side
+/// can open each as a host heap and use the title's own pages in place of
+/// copies (`victory_gpu::uma`).
+///
+/// Why: on a PC with 16 GB the process committed 21-23 GB, half of it our
+/// copies of title memory in write-combined memory the card reads over the
+/// bus, and the title was paged out to 1 GB. The driver opens a committed
+/// section as a heap (`OpenExistingHeapFromFileMapping`, probed on an RX
+/// 6700 XT) and refuses a reserved one, as the pool was made until now; the
+/// title's views of it may change under the heap. Chunks: an opened heap is
+/// resident while it stands, so the GPU side opens only the chunks it uses.
+/// The cost: the pages count against the commit limit at once, not as they
+/// are first touched; a chunk the host will not commit is made reserved, as
+/// before, and simply not opened.
+fn uma() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UMA").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// `VICTORY_UMA_CHUNK_MB` (256; 64 to 4,095) in pages of [`PAGE`].
+fn uma_chunk_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_UMA_CHUNK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
+        (mb.clamp(64, 4095) << 20) / PAGE
+    });
+    *PAGES
+}
+
+/// A section of `pages` pages for physical memory: committed with [`uma`]
+/// (reserved if the host refuses: warned once), else reserved (committed
+/// whole under Wine). Told to the GPU side. `None` if none could be made.
+fn new_section(pages: usize) -> Option<Arc<Section>> {
+    let size = pages * PAGE;
+    let make = |flags: u32| {
+        // SAFETY: plain section creation.
+        unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | flags, (size as u64 >> 32) as u32, size as u32, std::ptr::null()) }
+    };
+    // Under Wine a committed section is a sparse file, free until touched,
+    // and committing a reserved one page by page costs a wineserver request
+    // each that scans every range committed so far: commit it whole there.
+    let mut whole = on_wine() || uma();
+    let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+    if handle.is_null() && whole && !on_wine() {
+        let error = std::io::Error::last_os_error();
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(pages, %error, "VICTORY_UMA: a committed section was refused; reserved instead (not used in place)"));
+        whole = false;
+        handle = make(SEC_RESERVE);
+    }
+    if handle.is_null() {
+        tracing::warn!(pages, error = %std::io::Error::last_os_error(), "XMemAllocatePhysicalPages failed");
+        return None;
+    }
+    // For the GPU side: only a committed section can be opened as a host
+    // heap (`victory_gpu::inplace`, `victory_gpu::uma`).
+    victory_gpu::title_memory_section(handle as usize, size as u64, whole);
+    Some(Arc::new(Section {
+        handle,
+        pages,
+        whole,
+        window: std::sync::OnceLock::new(),
+        committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+    }))
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -747,48 +817,33 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    }
+    // Pagefile-backed sections, their pages committed when first mapped or
+    // written (`commit`): the title asks for 6.1 GiB at once, which a busy
+    // host often cannot commit (error 1450). One section for all of it, or
+    // with [`uma`] chunks of [`uma_chunk_pages`] made committed, which the
+    // GPU side can open as heaps one by one (`victory_gpu::uma`).
+    let per = if uma() { uma_chunk_pages() } else { n };
+    let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
+    let mut made = 0;
+    while made < n {
+        let pages_here = per.min(n - made);
+        let Some(section) = new_section(pages_here) else {
+            // SAFETY: checked non-null. The sections made go with `sections`.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        sections.push(section);
+        made += pages_here;
     }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
@@ -800,8 +855,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / per].clone(),
+            index: index % per,
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
@@ -862,7 +917,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
