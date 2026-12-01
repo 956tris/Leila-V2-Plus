@@ -141,7 +141,7 @@ impl Host {
         // after the other.
         unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
-            device.CreateQueryHeap(
+            crate::shared_memory::query_heap(&device,
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
                     Count: 2 * SPANS as u32,
@@ -153,11 +153,11 @@ impl Host {
             let back = self.read_back_buffer(16 * SPANS as u64, Purpose::Readback).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let mut lists = Vec::with_capacity(2 * SPANS);
             for i in 0..2 * SPANS as u32 {
                 let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    crate::shared_memory::command_list(&device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, &back, u64::from(i) * 8);
                 list.Close()?;

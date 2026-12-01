@@ -590,7 +590,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return create().inspect(crate::shared_memory::pipeline);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -609,6 +609,7 @@ pub(crate) fn pipeline(
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
+            crate::shared_memory::pipeline(&pso);
             return Ok(pso);
         }
         Err(e) => e,
@@ -634,6 +635,7 @@ pub(crate) fn pipeline(
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
+    crate::shared_memory::pipeline(&pso);
     Ok(pso)
 }
 

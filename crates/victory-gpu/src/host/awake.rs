@@ -165,11 +165,11 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             &mut sum,
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
         for _ in 0..2 {
             let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+                crate::shared_memory::command_list(&device, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, Some(&pso))?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
@@ -236,9 +236,9 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                crate::shared_memory::command_list(&device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             list.CopyBufferRegion(&seen, 0, &buffer, 0, 4096);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

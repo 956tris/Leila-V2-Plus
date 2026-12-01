@@ -465,9 +465,9 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
                     .ok()?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+                let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&device, D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+                    crate::shared_memory::command_list(&device, 0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
                 let to = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&made),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,

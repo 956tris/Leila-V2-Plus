@@ -17,6 +17,15 @@
 //! handle increments and reported separately because the device chooses
 //! the physical backing. Process-heap snapshots and DEFAULT-heap hash
 //! buffers also have separate counters and are outside the shared total.
+//!
+//! In Step 1's cutscene a sample matched within 0.4 s measured 7,467 MiB
+//! in Task Manager, 7,145 MiB in DXGI's non-local segment and 5,305 MiB
+//! explicitly charged here. Driver allocations behind command objects and
+//! PSOs have no byte sizes in our object descriptors. Count their live
+//! objects and creations, and compare the residual (DXGI minus explicit
+//! bytes) with allocator trimming off and on. Trim also releases some
+//! list and scratch storage, so that difference measures the effect of
+//! the policy. Timestamp payload and swap buffers are sized separately.
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -24,7 +33,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ID3D12DescriptorHeap, ID3D12Device, ID3D12Heap,
-    ID3D12Object, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Object, ID3D12PipelineState,
+    ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
@@ -48,12 +59,15 @@ pub(crate) enum Purpose {
     DescriptorCpu,
     SnapshotCpu,
     HashLocal,
+    QueryPayload,
+    SwapBuffers,
 }
 
-const LABELS: [&str; Purpose::HashLocal as usize + 1] = [
+const LABELS: [&str; Purpose::SwapBuffers as usize + 1] = [
     "windows", "title_buffers", "card_cpu", "texture_staging", "list_uploads", "list_scratch",
     "readback", "send", "compare", "descriptor_data", "indirect", "spare", "other", "imported",
     "descriptor_visible_est", "descriptor_cpu_est", "snapshots_cpu", "hashes_local",
+    "timestamp_payload_est", "swap_back_buffers_est",
 ];
 static LIVE: [AtomicU64; LABELS.len()] = [const { AtomicU64::new(0) }; LABELS.len()];
 
@@ -183,6 +197,98 @@ pub(crate) fn descriptor_heap(
     Ok(heap)
 }
 
+/// Driver-managed allocations with no byte count in the D3D12 creation call.
+#[derive(Clone, Copy)]
+enum ObjectKind {
+    Allocator,
+    List,
+    Pipeline,
+}
+
+const OBJECT_KINDS: usize = ObjectKind::Pipeline as usize + 1;
+static OBJECTS: [AtomicU64; OBJECT_KINDS] = [const { AtomicU64::new(0) }; OBJECT_KINDS];
+static OBJECTS_MADE: [AtomicU64; OBJECT_KINDS] = [const { AtomicU64::new(0) }; OBJECT_KINDS];
+
+fn object(kind: ObjectKind, object: &ID3D12Object) {
+    if on() {
+        let kind = kind as usize;
+        OBJECTS_MADE[kind].fetch_add(1, Ordering::Relaxed);
+        attach(object, Charge::add(&OBJECTS[kind], 1));
+    }
+}
+
+pub(crate) fn pipeline(pso: &ID3D12PipelineState) {
+    object(ObjectKind::Pipeline, pso);
+}
+
+pub(crate) fn commands() -> [u64; 4] {
+    let [allocators, lists] = [ObjectKind::Allocator, ObjectKind::List].map(|kind| kind as usize);
+    [OBJECTS[allocators].load(Ordering::Relaxed), OBJECTS[lists].load(Ordering::Relaxed),
+        OBJECTS_MADE[allocators].load(Ordering::Relaxed), OBJECTS_MADE[lists].load(Ordering::Relaxed)]
+}
+
+/// # Safety
+/// The caller upholds D3D12's allocator creation contract.
+pub(crate) unsafe fn command_allocator(
+    device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE,
+) -> windows::core::Result<ID3D12CommandAllocator> {
+    // SAFETY: the caller supplies the live device and allocator type.
+    let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(kind)? };
+    object(ObjectKind::Allocator, &allocator);
+    Ok(allocator)
+}
+
+/// # Safety
+/// The caller upholds D3D12's command-list creation contract.
+pub(crate) unsafe fn command_list(
+    device: &ID3D12Device, node: u32, kind: D3D12_COMMAND_LIST_TYPE,
+    allocator: &ID3D12CommandAllocator, initial: Option<&ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12GraphicsCommandList> {
+    // SAFETY: life and compatibility of the allocator and state are the caller's.
+    let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(node, kind, allocator, initial)? };
+    object(ObjectKind::List, &list);
+    Ok(list)
+}
+
+/// # Safety
+/// The caller upholds D3D12's query-heap creation contract.
+pub(crate) unsafe fn query_heap(
+    device: &ID3D12Device, desc: &D3D12_QUERY_HEAP_DESC, heap: &mut Option<ID3D12QueryHeap>,
+) -> windows::core::Result<()> {
+    // SAFETY: the caller supplies the device, descriptor and output.
+    unsafe { device.CreateQueryHeap(desc, heap)? };
+    if desc.Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+        && let Some(heap) = heap
+        && let Some(charge) = Charge::new(Purpose::QueryPayload, u64::from(desc.Count) * 8)
+    {
+        attach(heap, charge);
+    }
+    Ok(())
+}
+
+pub(crate) fn swap_buffers(
+    device: &ID3D12Device, swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, count: u32,
+) {
+    if !on() {
+        return;
+    }
+    for index in 0..count {
+        // SAFETY: plain queries of the existing DXGI buffers and their descriptors.
+        let sized = unsafe {
+            swap_chain.GetBuffer::<ID3D12Resource>(index).ok().map(|buffer| {
+                let info = device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]);
+                (buffer, info.SizeInBytes)
+            })
+        };
+        if let Some((buffer, bytes)) = sized
+            && bytes != u64::MAX
+            && let Some(charge) = Charge::new(Purpose::SwapBuffers, bytes)
+        {
+            attach(&buffer, charge);
+        }
+    }
+}
+
 const MIB: f64 = (1 << 20) as f64;
 
 fn sample() -> [u64; LABELS.len()] {
@@ -209,7 +315,16 @@ pub(crate) fn log() {
         let _ = write!(line, " {label}={:.2}", bytes as f64 / MIB);
     }
     let dxgi = crate::host::host().and_then(|host| host.video_memory_groups()).map(|groups| groups[1][1] as f64 / MIB);
-    tracing::info!(dxgi_nonlocal_mib = ?dxgi, "shared GPU memory by purpose (MiB): {line} card_cpu_private={private_mirror:.2}");
+    let [allocators, lists, allocators_made, lists_made] = commands();
+    let pipelines = OBJECTS[ObjectKind::Pipeline as usize].load(Ordering::Relaxed);
+    let [trimmed_list, trimmed_prelude] = crate::host::ALLOCATOR_TRIMS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!(
+        dxgi_nonlocal_mib = ?dxgi,
+        "shared GPU memory by purpose (MiB): {line} card_cpu_private={private_mirror:.2} \
+         allocators_live={allocators} command_lists_live={lists} allocators_created={allocators_made} \
+         command_lists_created={lists_made} title_psos_live={pipelines} \
+         list_allocator_trims={trimmed_list} prelude_allocator_trims={trimmed_prelude}"
+    );
 }
 
 #[cfg(test)]

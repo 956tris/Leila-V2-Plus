@@ -26,6 +26,8 @@
 //! every second and when the meter goes. `shared_gpu_alloc_mb` is the
 //! live system-memory allocation total in MiB, sampled every second with
 //! `VICTORY_SHARED_MEMORY_STATS=1` and omitted when accounting is off.
+//! Live command object counts and creations since the prior frame are
+//! appended under the same switch.
 //!
 //! `t_s` is seconds since the device was made, the clock the timeline and
 //! the recorder's triggers count from, so a start time read off this file
@@ -79,6 +81,7 @@ pub(super) struct FrameCsv {
     /// Memory, as of `sampled`: private MiB, free MiB, shared GPU allocations.
     memory: (f64, f64, Option<f64>),
     sampled: Instant,
+    command_counts: [u64; 2],
 }
 
 impl FrameCsv {
@@ -102,7 +105,11 @@ impl FrameCsv {
             }
         };
         let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
-        let shared_header = if crate::shared_memory::on() { ",shared_gpu_alloc_mb" } else { "" };
+        let shared_header = if crate::shared_memory::on() {
+            ",shared_gpu_alloc_mb,allocators_live,command_lists_live,allocators_created,command_lists_created"
+        } else {
+            ""
+        };
         if writeln!(out, "{HEADER}{shared_header}").is_err() {
             return None;
         }
@@ -116,6 +123,10 @@ impl FrameCsv {
             flushed: now,
             memory: sample_memory(),
             sampled: now,
+            command_counts: {
+                let [_, _, allocators, lists] = crate::shared_memory::commands();
+                [allocators, lists]
+            },
         })
     }
 
@@ -163,7 +174,11 @@ impl FrameCsv {
             self.memory.1,
         );
         if let Some(shared) = self.memory.2 {
-            let _ = write!(self.line, ",{shared:.2}");
+            let [allocators, lists, allocators_made, lists_made] = crate::shared_memory::commands();
+            let new_allocators = allocators_made.saturating_sub(self.command_counts[0]);
+            let new_lists = lists_made.saturating_sub(self.command_counts[1]);
+            self.command_counts = [allocators_made, lists_made];
+            let _ = write!(self.line, ",{shared:.2},{allocators},{lists},{new_allocators},{new_lists}");
         }
         self.line.push('\n');
         if self.out.write_all(self.line.as_bytes()).is_err() {

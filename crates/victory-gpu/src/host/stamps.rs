@@ -118,7 +118,7 @@ impl Host {
         unsafe {
             std::ptr::write_bytes(back, 0, 16 * MOST);
             let mut heap: Option<ID3D12QueryHeap> = None;
-            self.device.CreateQueryHeap(
+            crate::shared_memory::query_heap(&self.device,
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
                     Count: 2 * MOST as u32,
@@ -127,11 +127,11 @@ impl Host {
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let mut lists = Vec::with_capacity(2 * MOST);
             for at in 0..2 * MOST as u32 {
                 let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    crate::shared_memory::command_list(&self.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 1, &buffer, u64::from(at) * 8);
                 list.Close()?;

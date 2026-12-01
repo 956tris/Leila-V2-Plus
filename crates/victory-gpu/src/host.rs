@@ -364,8 +364,8 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
                     ..Default::default()
                 })?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let list: ID3D12GraphicsCommandList = crate::shared_memory::command_list(&device, 0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.CopyBufferRegion(&to, 0, &from, 0, 16);
                 list.Close()?;
                 *aside = Some(Aside {
@@ -1706,7 +1706,7 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
     };
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        unsafe { crate::shared_memory::command_allocator(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT) };
     match fresh {
         Ok(fresh) => {
             retire(std::mem::replace(allocator, fresh));
@@ -5154,10 +5154,9 @@ impl Host {
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    crate::shared_memory::command_allocator(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    crate::shared_memory::command_list(&self.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -5178,10 +5177,8 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+            let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = crate::shared_memory::command_list(&self.device,
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &allocator,
@@ -5804,9 +5801,9 @@ impl Host {
         // SAFETY: plain object creation.
         let copying = relay_copy().then(|| unsafe {
             (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let allocator: ID3D12CommandAllocator = crate::shared_memory::command_allocator(&self.device, D3D12_COMMAND_LIST_TYPE_COPY)?;
                 let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    crate::shared_memory::command_list(&self.device, 0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
@@ -7617,8 +7614,7 @@ impl HostList {
                 };
                 // SAFETY: plain object creation.
                 unsafe {
-                    device
-                        .CreateQueryHeap(
+                    crate::shared_memory::query_heap(&device,
                             &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
                             &mut heap,
                         )
@@ -10716,7 +10712,7 @@ impl PresentTiming {
         // SAFETY: read a queue property and allocate a timestamp heap.
         let (frequency, heap) = unsafe {
             let mut heap: Option<ID3D12QueryHeap> = None;
-            host.device.CreateQueryHeap(
+            crate::shared_memory::query_heap(&host.device,
                 &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: COUNT, NodeMask: 0 },
                 &mut heap,
             ).ok()?;
@@ -11496,6 +11492,7 @@ impl Host {
                     if p.format != format {
                         p.composer = None;
                     }
+                    crate::shared_memory::swap_buffers(&self.device, &p.swap_chain, BUFFERS);
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
@@ -11845,6 +11842,7 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            crate::shared_memory::swap_buffers(&self.device, &swap_chain, BUFFERS);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
