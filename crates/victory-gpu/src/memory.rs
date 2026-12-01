@@ -1424,8 +1424,10 @@ pub(crate) fn ready(
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        let (start, len) = shadow.span();
+        // From the copy's own first byte: a title buffer placed in a heap
+        // (`crate::uma`) begins `offset` bytes into its buffer.
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, shadow.offset(start), len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever

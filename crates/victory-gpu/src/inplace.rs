@@ -314,9 +314,19 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The bytes of a section the runtime told of, and whether it was made
+/// committed (so that it can be opened as a heap); `None` if it is not
+/// known (or gone).
+pub(crate) fn section_info(section: usize) -> Option<(u64, bool)> {
+    views().sections.iter().find(|s| s.0 == section).map(|s| (s.1, s.2))
+}
+
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    // A handle's number given out again: what was opened on the section
+    // that had it before is not this one's (`crate::uma`).
+    crate::uma::forget(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -328,6 +338,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // The heap opened on it (`crate::uma`) is let go of here; the buffers
+    // placed in it live on through the copies that hold them.
+    crate::uma::forget(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);

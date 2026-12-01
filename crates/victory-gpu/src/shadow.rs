@@ -187,6 +187,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Placed by `crate::uma`: `buffer` is the one buffer over a whole
+    /// section that every range in it shares (so no other count of its
+    /// references says whether a slot views this range), and what shaders
+    /// write through it is noted written once the list has run
+    /// ([`Shadow::gpu_writes`]).
+    uma: bool,
 }
 
 /// Based on crossducking/RAZDA4A-XEN 76b58130, vix0e0e/VIctory-LITE e66dcc25
@@ -3465,6 +3471,9 @@ impl Drop for Shadow {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
+            if self.uma {
+                crate::uma::gone(self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3807,7 +3816,9 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                    // (A range `crate::uma` placed shares its buffer with
+                    // the others in its section: nothing to count there.)
+                    && (s.uma || crate::host::references(&s.buffer) == 1)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3931,6 +3942,16 @@ impl Shadow {
         shadow
     }
 
+    /// [`Shadow::placed`] for what `crate::uma` placed: a buffer over a whole
+    /// section, `bias` the range's byte offset in it. Everything that reads
+    /// the buffer at a title address goes through [`Shadow::offset`] or
+    /// [`Shadow::gpu`], which add it.
+    fn placed_by_uma(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+        let mut shadow = Shadow::placed(placed, start, len, window);
+        shadow.uma = true;
+        shadow
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -4005,6 +4026,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            uma: false,
         }
     }
 
@@ -4031,10 +4053,15 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching. (Windows of
         // the page pool in place, `VICTORY_PORT_WINDOWS`, are: the range is
-        // noted written once the list has run, `crate::port::windows_written`.)
+        // noted written once the list has run, `crate::port::windows_written`.
+        // So is everything `crate::uma` placed, windows and title buffers.)
         if self.place.is_some() {
-            if self.window && crate::port::is_window_in_place(self.start, self.len) {
-                list.defer_in_place_write(address as usize, len.min(self.left(address)) as usize);
+            if self.uma || (self.window && crate::port::is_window_in_place(self.start, self.len)) {
+                let len = len.min(self.left(address));
+                if self.uma {
+                    crate::uma::wrote(len);
+                }
+                list.defer_in_place_write(address as usize, len as usize);
             }
             return;
         }
@@ -6187,6 +6214,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // Unified memory (`crate::uma`, `VICTORY_UMA=1` with
+        // `VICTORY_UMA_BUFFERS=1`): the buffer over the title's section, big
+        // or not.
+        if crate::uma::buffers_on()
+            && let Some(placed) = crate::uma::place(key.0, len, false)
+        {
+            entry.shadow = Some(Arc::new(Shadow::placed_by_uma(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -6518,7 +6554,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
+    // window is the title's own memory, with nothing to copy. Unified
+    // memory (`crate::uma`) first: the buffer over the title's section.
+    if let Some(placed) = crate::uma::place(start, len, true) {
+        let shadow = Arc::new(Shadow::placed_by_uma(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     if let Some(placed) = crate::port::place_for(start, len, true)
         .or_else(|| crate::port::place_window(start, len))
         .or_else(|| crate::inplace::place_for(start, len, true))
