@@ -118,10 +118,14 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most 256 MiB of spare send buffers is kept (PR #3994), saving system RAM
-/// while avoiding churn on steady frames.
+/// Keep the previous cap on larger hosts and size idle send buffers down
+/// where Windows' shared GPU budget is smaller (158d3177).
 fn kept() -> u64 {
-    256 << 20
+    match (crate::residency::small_host_ram(), on_card()) {
+        (true, true) => 64 << 20,
+        (true, false) => 128 << 20,
+        (false, _) => 256 << 20,
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -162,15 +166,30 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut evicted = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.push(memory);
-        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-            evicted.push(spare.remove(0).buffer);
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    spare.push(memory);
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    trim_locked(spare, kept());
+}
+
+/// Reclaim idle upload buffers while retaining a small hot set under pressure.
+pub(super) fn trim() {
+    let limit = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    trim_locked(SPARE.lock().unwrap_or_else(|e| e.into_inner()), limit);
+}
+
+fn trim_locked(mut spare: std::sync::MutexGuard<'_, Vec<Memory>>, limit: u64) {
+    let mut bytes = spare.iter().map(|m| m.size).sum::<u64>();
+    let mut removed = 0;
+    for m in &*spare {
+        if bytes <= limit {
+            break;
         }
+        bytes -= m.size;
+        removed += 1;
     }
+    let evicted = spare.drain(..removed).map(|m| m.buffer).collect();
+    drop(spare);
     super::drop_resources_aside(evicted);
 }
 
@@ -178,21 +197,31 @@ pub(super) fn give_back(memory: Memory) {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// One copy's sends: indices into the submission's contiguous run list,
+/// and its pairs (where in the memory, how many).
 struct Copy {
-    runs: Vec<(usize, u64, usize)>,
+    runs: std::ops::Range<usize>,
     pairs: (u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    // Must join before releasing the mapped staging memory below.
+    copying: Option<crate::shadow::CopyBeside>,
     memory: Memory,
     copies: Vec<Copy>,
+    runs: Vec<(usize, u64, usize)>,
 }
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+
+fn beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+}
+
+pub(super) static BESIDE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -203,25 +232,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    // Flatten the plan as in VIctory-NVIDIA #2587. A busy frame can have
+    // thousands of small copies, so avoid a separate Vec for every copy.
+    let mut runs = Vec::new();
     for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let start = runs.len();
+        let mut words = 0;
+        for &(a, b) in ranges {
+            if short(&(a, b)) {
+                words += (b - a) / 4;
+            } else {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs: start..runs.len(), pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut moves = Vec::with_capacity(runs.len());
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(runs[copy.runs.clone()].iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -250,15 +286,36 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    let bytes: u64 = moves.iter().map(|m| m.2 as u64).sum();
+    STATS[0].fetch_add(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    let copying = if beside() && bytes >= 512 * 1024 {
+        BESIDE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        BESIDE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        // SAFETY: the submission lock keeps the dirty ranges unchanged.
+        // The recording path joins the copies before releasing those
+        // shadows, changing the references, or sending any GPU work.
+        Some(unsafe { crate::shadow::copy_beside(moves) })
+    } else {
+        crate::shadow::copy_all(moves);
+        None
+    };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { copying, memory, copies, runs })
 }
 
 impl Own {
+    pub(super) fn copied(&mut self) {
+        if let Some(copying) = self.copying.take() {
+            let began = std::time::Instant::now();
+            drop(copying);
+            let waited = began.elapsed().as_micros() as u64;
+            STATS[3].fetch_add(waited, Ordering::Relaxed);
+            BESIDE_STATS[2].fetch_add(waited, Ordering::Relaxed);
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -277,7 +334,7 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+            for &(a, from, n) in &self.runs[copy.runs.clone()] {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
@@ -328,7 +385,8 @@ impl Own {
     }
 
     /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
+    pub(super) fn memory(mut self) -> Memory {
+        self.copied();
         self.memory
     }
 }

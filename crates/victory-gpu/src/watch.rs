@@ -125,9 +125,9 @@ struct Journal {
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
     parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
-    /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
-    /// and the asking that did: `writes` answers for a range inside one
-    /// from the journal, without another kernel call.
+    /// Sorted, disjoint page ranges asked ahead for a submission's refreshes
+    /// ([`ask_ahead`]) and the asking that did. `writes` answers for a range
+    /// inside one from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -326,6 +326,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands. Avoid rebuilding the range list
+    // and probing the published blocks ahead of every refresh group.
+    if asking_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -337,12 +342,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
+    let _all = Asking::hold_all();
+    if asking_kept() {
         return;
     }
-    let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < pieces.len() {
@@ -362,6 +365,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
+    join_ahead(&mut asked);
     j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -513,6 +517,11 @@ pub(crate) fn ask_ahead_done() {
     }
 }
 
+/// Whether a submission's write-watch asking already stands.
+pub(crate) fn asking_kept() -> bool {
+    journal().kept
+}
+
 /// Whether a submission asks the kernel once, before its first refresh,
 /// about every range its lists refresh (`VICTORY_ASK_ONCE=1`; off by
 /// default).
@@ -562,18 +571,31 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let mut unasked: Vec<_> = ranges
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start < end && !published(start, end))
+        .map(|(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !ahead_contains(&ahead, first, last))
+        .collect();
+    unasked.sort_unstable();
+    unasked.dedup();
     let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+    let mut taken = 0;
+    let previous = ahead.len();
+    for (first, last) in unasked {
+        // These candidates are sorted. A successful earlier asking with
+        // an end at or past this end already covered this one.
+        if last > taken
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
             ahead.push((first, last));
+            taken = last;
         }
+    }
+    if ahead.len() != previous {
+        join_ahead(&mut ahead);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -652,6 +674,29 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// Coalesce only the ranges the kernel successfully answered, including
+/// adjacent ones. The shared asking number covers every page in their union.
+fn join_ahead(ahead: &mut Vec<(usize, usize)>) {
+    ahead.sort_unstable();
+    ahead.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
+        }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+}
+
+/// Whether the write-watch result covers a whole range (VIctory-NVIDIA 03d5f570).
+#[inline]
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    if ahead.len() <= 8 {
+        return ahead.iter().any(|&(a, b)| a <= first && last <= b);
+    }
+    let index = ahead.partition_point(|&(a, _)| a <= first);
+    index > 0 && ahead[index - 1].1 >= last
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -660,9 +705,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +724,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -773,7 +816,7 @@ impl JournalRead {
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
         }
         let j = &self.0;
-        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !known && !ahead_contains(&j.ahead, first, last) {
             return false;
         }
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3321,6 +3364,19 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn ahead_contains_a_joined_range_without_crossing_holes() {
+        let mut ahead: Vec<_> = (0..12).map(|i| (i * 10 + 1, i * 10 + 6)).collect();
+        ahead.extend([(26, 29), (22, 24), (24, 27)]);
+        join_ahead(&mut ahead);
+        assert_eq!(ahead.len(), 12);
+        assert!(ahead_contains(&ahead, 21, 29));
+        assert!(ahead_contains(&ahead, 26, 28));
+        assert!(!ahead_contains(&ahead, 28, 32));
+        assert!(!ahead_contains(&ahead, 0, 5));
+        assert!(!ahead_contains(&ahead, 115, 117));
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

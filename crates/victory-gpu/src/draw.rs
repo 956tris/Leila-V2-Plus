@@ -187,6 +187,17 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+fn bake_sources_on() -> bool {
+    crate::toggled!("VICTORY_BAKE_SOURCES")
+}
+
+/// Give the bake's own textures priority over the general bindless queue.
+/// The older full pass remains the fallback for unrecognized bakes and for
+/// sources that could not be read or made ready (VIctory-NVIDIA ec2fac51).
+fn bake_source_first() -> bool {
+    crate::asked_for!("VICTORY_BAKE_SOURCE_FIRST") && bake_sources_on()
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -229,6 +240,26 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_SOURCE_COUNTS: usize = 9;
 static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] = [const { AtomicU64::new(0) }; BAKE_SOURCE_COUNTS];
 
+const BAKE_RECORD_STRIDE: u64 = 304;
+const BAKE_READ_BYTES: u64 = 64 << 10;
+const MOST_BAKE_SOURCES: usize = 1024;
+
+struct BakeSources {
+    slots: Vec<u32>,
+    complete: bool,
+}
+
+/// A range that still fits its view and can be read in full by the bake's
+/// source scanner. Keep the old prefix read for other layouts.
+fn bake_records_fit(first: u32, end: u32, stride: u64, len: u64) -> Option<(u64, u64)> {
+    if stride != BAKE_RECORD_STRIDE {
+        return None;
+    }
+    let start = u64::from(first) * stride;
+    let bytes = u64::from(end.checked_sub(first)?) * stride;
+    (bytes != 0 && bytes <= BAKE_READ_BYTES && start + bytes <= len).then_some((start, bytes))
+}
+
 /// The records of its decorations a bake reads ([`State::bake_sources`]),
 /// from the words of a constant buffer of its: the first and the end record
 /// at byte 0x78, if they make a range of at most 256 records.
@@ -245,12 +276,11 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
 /// constants' first, at most 1,024): those not 0 that `names_texture` says
 /// hold a texture view.
 fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
-    const MOST_SOURCES: usize = 1024;
     let mut seen = std::collections::HashSet::new();
     words
         .into_iter()
         .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
-        .take(MOST_SOURCES)
+        .take(MOST_BAKE_SOURCES)
         .collect()
 }
 
@@ -557,6 +587,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Immutable descriptor runs shared with other lists. Each run is
+    /// returned when both the cache and the last list let it go.
+    shared: Vec<std::sync::Arc<SharedTable>>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -564,6 +597,11 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    /// Direct root views of registered buffers already refreshed in this
+    /// list, indexed by address and descriptor type.
+    root_views: std::collections::HashMap<(u64, bool), RootView>,
+    /// Bounded root SRV tails refreshed since the last write in this list.
+    root_tails: std::collections::HashMap<u64, (u64, u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// No dispatch, drawing shader that writes, copy, clear or resolve was
@@ -603,7 +641,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -616,9 +654,12 @@ impl State {
         self.slots_back();
         self.fresh_tables.clear();
         self.fresh_longest.clear();
+        self.shared.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_views.clear();
+        self.root_tails.clear();
         self.tables_gone = true;
     }
 
@@ -735,6 +776,19 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+#[derive(Clone, Copy)]
+struct RootView {
+    gpu: u64,
+    #[cfg(feature = "diagnostics")]
+    len: u64,
+    epoch: u64,
+    generation: u64,
+}
+
+fn root_same() -> bool {
+    crate::asked_for!("VICTORY_ROOT_SAME")
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1181,16 +1235,13 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
-/// The host address of a root view: its buffer's host copy, or for a
-/// constant buffer not 256-byte aligned there (the console needs 16) a
-/// copy in upload memory.
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB
 /// (cut at their buffer's end), other views as all that is left of their
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view_len(srv: bool) -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1198,18 +1249,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
-    let gpu = shadow.gpu(address);
-    if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
-        #[cfg(feature = "diagnostics")]
-        crate::book::root(gpu, len);
-        return Some(gpu);
-    }
-    list.fill_scratch(address as *const u8, len)
+    if srv { limit } else { 1 << 16 }
 }
 
 macro_rules! once {
@@ -2272,7 +2312,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = self.root_view(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -2370,9 +2410,7 @@ impl State {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len, self.pipeline);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2520,7 +2558,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            self.refresh_root_tail(list, s, *a);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -2532,6 +2570,63 @@ impl State {
             }
         }
         true
+    }
+
+    /// The host address of a root view. An unaligned constant buffer keeps
+    /// the list's existing deferred scratch path.
+    fn root_view(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        let key = (address, srv);
+        let at = root_same().then(|| (list.epoch(), crate::shadow::binding_generation()));
+        if let Some(at) = at
+            && let Some(&view) = self.root_views.get(&key)
+            && (view.epoch, view.generation) == at
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(view.gpu, view.len);
+            return Some(view.gpu);
+        }
+        let shadow = crate::shadow::find(address, 1)?;
+        let len = shadow.left(address).min(root_view_len(srv));
+        let gpu = shadow.gpu(address);
+        if !srv && gpu % 256 != 0 {
+            return list.fill_scratch(address as *const u8, len);
+        }
+        shadow.refresh(list, address, len);
+        #[cfg(feature = "diagnostics")]
+        crate::book::root(gpu, len);
+        // Loose windows are not registered and can be replaced independently
+        // of the buffer generation. Keep using lookup for those.
+        if let Some(at) = at
+            && self.root_views.len() < 128
+            && crate::shadow::peek(address, 1).is_some_and(|current| std::sync::Arc::ptr_eq(&current, &shadow))
+            && crate::shadow::binding_generation() == at.1
+        {
+            self.root_views.insert(key, RootView {
+                gpu,
+                #[cfg(feature = "diagnostics")]
+                len,
+                epoch: at.0,
+                generation: at.1,
+            });
+        }
+        Some(gpu)
+    }
+
+    fn refresh_root_tail(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64) {
+        let left = shadow.left(address);
+        if !root_same() {
+            shadow.refresh(list, address, left);
+            return;
+        }
+        let epoch = list.epoch();
+        let low = self.root_tails.get(&shadow.id()).filter(|&&(e, _)| e == epoch).map_or(u64::MAX, |&(_, low)| low);
+        let len = left.min(low.saturating_sub(address));
+        if len != 0 {
+            shadow.refresh(list, address, len);
+            if self.root_tails.len() < 128 || self.root_tails.contains_key(&shadow.id()) {
+                self.root_tails.insert(shadow.id(), (epoch, address));
+            }
+        }
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -2775,13 +2870,14 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
-    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
-        const MOST_BYTES: u64 = 64 << 10;
+    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> BakeSources {
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
-            let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
+            let mut bytes = vec![0u8; (len.min(BAKE_READ_BYTES) as usize) & !3];
             if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
                 words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+                return len == bytes.len() as u64;
             }
+            false
         };
         let roots = self.roots_ref(false);
         let entry = |slot: u8, dwords: u32| -> Option<View> {
@@ -2791,23 +2887,43 @@ impl State {
             crate::descriptor::view(table + u64::from(dwords) * 4)
         };
         let mut words = Vec::new();
+        let mut complete = false;
+        let mut skin = None;
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             // Constants first: they say which records the buffers' are.
             let mut range = None;
+            let mut pixel_table = None;
+            let mut all_constants = true;
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
                 let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) else {
+                    all_constants = false;
                     continue;
                 };
                 let from = words.len();
-                read(address, u64::from(size), &mut words);
-                range = bake_record_range(&words[from..]).or(range);
+                let full = read(address, u64::from(size), &mut words);
+                all_constants &= full;
+                let constants = &words[from..];
+                let decoded = bake_record_range(constants);
+                range = decoded.or(range);
+                if i == last && u.slot == 1 && full
+                    && let (Some(records), Some(&base)) = (decoded, constants.get(0x20 / 4))
+                {
+                    if pixel_table.is_none() || pixel_table == Some(records) && skin == Some(base) {
+                        pixel_table = Some(records);
+                    } else {
+                        all_constants = false;
+                    }
+                    skin = Some(base);
+                }
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
                 if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
                     words.extend_from_slice(constants);
+                } else {
+                    all_constants = false;
                 }
             }
             // The pixel stage's buffers alone: a mesh stage's are vertices and
@@ -2815,31 +2931,46 @@ impl State {
             if i != last {
                 continue;
             }
+            let mut record_buffer = false;
+            let mut all_buffers = true;
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
                 let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
                     .as_ref()
                     .and_then(crate::descriptor::host::buffer_range)
                 else {
+                    all_buffers = false;
                     continue;
                 };
                 let stride = u64::from(u.stride);
-                match range {
+                let full = match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
                         let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, &mut words);
+                        let full = address.checked_add(at)
+                            .is_some_and(|at| read(at, u64::from(end - first) * stride, &mut words));
+                        if u.slot == 1 && range == pixel_table && bake_records_fit(first, end, stride, len).is_some() {
+                            record_buffer |= full;
+                        }
+                        full
                     }
                     _ => read(address, len, &mut words),
-                }
+                };
+                all_buffers &= full;
             }
+            complete = BAKE_PIXEL_SHADERS.contains(&stage.shader.hash.as_str())
+                && record_buffer
+                && all_buffers
+                && all_constants;
         }
         // (Not a null view: slot 1 and others hold views of no resource,
         // which small numbers among the words name all the time; they were
         // the "failed" sources of the first runs, 588 of 3,720.)
-        bake_candidates(words, |w| {
+        let slots = bake_candidates(words, |w| {
             heap.handle(w).and_then(crate::descriptor::view).as_ref().is_some_and(|view| {
                 crate::descriptor::host::is_texture_view(view) && !matches!(view, View::Shader(0, _))
             })
-        })
+        });
+        complete &= slots.len() < MOST_BAKE_SOURCES && skin.is_some_and(|slot| slots.contains(&slot));
+        BakeSources { slots, complete }
     }
 
     /// Before a draw of the title's bake: every slot it can pick a texture
@@ -2856,23 +2987,20 @@ impl State {
     /// holds now (`crate::texture::unchanged`), is uploaded on `list` (the
     /// bake's own, run before the bake) whatever the card's room and the
     /// pass's budget, and published with the others in `sync`. Returns
-    /// the counts for the line ([`BAKE_SOURCES`]). `VICTORY_BAKE_SOURCES=0`:
-    /// not done (only the pass, as before).
+    /// the counts for the line ([`BAKE_SOURCES`]) and whether a complete
+    /// source selection was made ready.
     fn bring_bake_sources(
         &self,
         list: &HostList,
-        p: &HostPipeline,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         sync: &mut BakeSync,
-    ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0")) {
-            return None;
-        }
+        sources: &BakeSources,
+    ) -> ([u64; BAKE_SOURCE_COUNTS], bool) {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        let mut ready = 0;
+        for &index in &sources.slots {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -2912,6 +3040,7 @@ impl State {
                 if !shown {
                     sync.publish.push((index, handle, key));
                 }
+                ready += 1;
                 continue;
             }
             if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
@@ -2923,10 +3052,12 @@ impl State {
                     n[5] += 1;
                     sync.publish.push((index, handle, key));
                 }
+                ready += 1;
                 continue;
             }
             if shown && crate::texture::unchanged(resource, first) {
                 n[2] += 1;
+                ready += 1;
                 continue;
             }
             // Why it is not what the bake must read: the slot shows
@@ -2937,6 +3068,7 @@ impl State {
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
                 sync.publish.push((index, handle, key));
+                ready += 1;
                 continue;
             }
             let was_staged = crate::texture::is_staged(resource);
@@ -2964,8 +3096,9 @@ impl State {
                 sync.keep.push(copy);
             }
             sync.publish.push((index, handle, key));
+            ready += 1;
         }
-        Some(n)
+        (n, sources.complete && ready == sources.slots.len())
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -3024,8 +3157,34 @@ impl State {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
-                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
+                let mut source_counts = None;
+                let mut sources_ready = false;
+                if exact && bake_source_first() {
+                    let sources = self.bake_sources(p, heap);
+                    if sources.complete {
+                        let (counts, ready) = self.bring_bake_sources(bake_list, heap, host, &mut sync, &sources);
+                        source_counts = Some(counts);
+                        sources_ready = ready;
+                    }
+                    static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+                    let mode = usize::from(!sources_ready);
+                    let n = COUNTS[mode].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            frame,
+                            targeted = COUNTS[0].load(Ordering::Relaxed),
+                            fallback = COUNTS[1].load(Ordering::Relaxed),
+                            "decoration bake source priority (VICTORY_BAKE_SOURCE_FIRST)"
+                        );
+                    }
+                }
+                let used = BAKED_MS.load(Ordering::Relaxed);
+                let left = bake_ms.saturating_sub(if source_counts.is_some() {
+                    used.saturating_add(began.elapsed().as_millis() as u64)
+                } else {
+                    used
+                });
+                let run_pass = !sources_ready && left > 0
                     && (first
                         || !exact
                         || {
@@ -3054,8 +3213,15 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
-                    note_bake_sources(frame, n);
+                if bake_sources_on() {
+                    let counts = match source_counts {
+                        Some(n) if !run_pass => n,
+                        _ => {
+                            let sources = self.bake_sources(p, heap);
+                            self.bring_bake_sources(bake_list, heap, host, &mut sync, &sources).0
+                        }
+                    };
+                    note_bake_sources(frame, counts);
                 }
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
@@ -3222,14 +3388,15 @@ impl State {
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
         let memory = crate::host::host().and_then(|h| h.video_memory());
-        // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
-        // textures (a scene's first minutes) then drains in fewer frames.
+        // `VICTORY_TEXTURE_STAGE_MB` sets the shared budget of the optional
+        // texture passes. A bake still needs its inputs on the same draw.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let asked = *PER_FRAME_MB.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
         });
+        let asked = asked.map(|mb| mb.saturating_mul(1 << 20));
         let per_frame = match asked {
-            Some(mb) => mb << 20,
+            Some(bytes) => bytes,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
                 if crate::residency::limited_host_ram() {
@@ -3245,6 +3412,9 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
+        // The frame's cap on the runs of this pass (`VICTORY_TEXSPK_PASS_MS`, and
+        // `VICTORY_TEXSPK_PASS_PCT` of the last frame's duration).
+        let pass_cap = texspk_cap_ms(frame);
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -3268,7 +3438,7 @@ impl State {
         let frame_pass = !required && !baking && sync.is_none();
         if crate::descriptor::host::due_index()
             && frame_pass
-            && let Some(cap) = texspk_pass_ms()
+            && let Some(cap) = pass_cap
             && PASS_FRAME.load(Ordering::Relaxed) == frame
             && PASS_FRAME_NANOS.load(Ordering::Relaxed) >= cap.saturating_mul(1_000_000)
         {
@@ -3378,23 +3548,22 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
-        let bytes_at_most = if required || asked.is_some() {
-            bytes_at_most
-        } else {
+        let bytes_at_most = if frame_pass {
             crate::residency::prefetch_limit(
-                bytes_at_most,
+                bytes_at_most.min(asked.unwrap_or(u64::MAX)),
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
+        } else {
+            bytes_at_most
         };
 
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let frame_pass = !required && !baking && sync.is_none();
-        let span = match texspk_pass_ms() {
+        let span = match pass_cap {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
@@ -3586,6 +3755,30 @@ impl State {
             if !rest(6, || crate::residency::admit_texture_pass(required)) {
                 served = false;
                 break;
+            }
+            // The host copy this slot wants is made on the prep thread
+            // (`VICTORY_TEXSPK_PREP=1`), not here: asked for, and the slot
+            // stays due until the pass finds it made. Not for a bake or a
+            // pass before one, which cannot wait for the next frame.
+            if frame_pass
+                && crate::texture::prep::on()
+                && let Some(View::Shader(wanted, _)) =
+                    held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone())
+                && crate::resource::title_fills(wanted as This)
+            {
+                use crate::texture::prep::Ask;
+                match crate::texture::prep::ask(wanted as This) {
+                    Ask::Ready => {}
+                    Ask::Wait => continue,
+                    Ask::NoPlace => {
+                        for count in &HEAP_TEXTURES_NO_PLACE {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
+                    }
+                }
             }
             // The card has no room for a new block of textures
             // (`crate::pool::gate`): the host copy this slot wants is made
@@ -3859,7 +4052,7 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
+        if frame_pass && pass_cap.is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
@@ -4961,17 +5154,65 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
+            // A shared table cannot own list-local constant scratch or
+            // change views as a consequence of writes from another list.
+            let reusable = (shared_tables() && !group.has_cbv && !group.has_uav && n <= 256)
+                .then(|| capture_shared_table(table, n))
+                .flatten();
+            let shared_key = SharedKey {
+                heap_id: host.id(),
+                source: if same_tables() { 0 } else { table },
+                slots: n,
+                hash: key.2,
+            };
+            if let Some(slots) = &reusable
+                && let Some(shared) = SharedTables::find(shared_key, slots)
+            {
+                let first = shared.first;
+                self.shared.push(shared);
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [reader.0, 0, 0] });
+                crate::host::slot_stats::cache(crate::host::slot_stats::HAD, n);
+                use_shared_views(list, host, table, group, &selected, title_first, own, slots);
+                made.push((slot, first * 32));
+                continue;
+            }
+            let Some(first) = host.dynamic(n)
+                .or_else(|| {
+                    SharedTables::unpark().then(|| host.dynamic(n)).flatten()
+                })
+                .or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [reader.0, 0, 0] });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+            let heap_at = std::ptr::from_ref(heap) as usize;
             Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, n);
             self.count_made(key, first, compute);
+            if let Some(slots) = reusable {
+                // Build exactly the descriptors captured above. Re-reading
+                // the title's descriptor memory here would allow a rewrite
+                // between the lookup key and the actual copied view.
+                for (offset, slot) in slots.iter().enumerate() {
+                    let index = first + offset as u32;
+                    match &slot.view {
+                        Some(view) => host.make_at(index, view),
+                        None => host.make_null(index),
+                    }
+                }
+                use_shared_views(list, host, table, group, &selected, title_first, own, &slots);
+                // A failed descriptor may contain a fallback texture, so
+                // only publish when every slot shows the expected copy.
+                if shared_slots_match(&slots, |offset| host.raw_in(first + offset)) {
+                    self.shared.push(SharedTables::add(shared_key, heap_at, first, slots));
+                } else {
+                    self.dynamic.push((heap_at, host.id(), first, n));
+                }
+                made.push((slot, first * 32));
+                continue;
+            }
+            self.dynamic.push((heap_at, host.id(), first, n));
             // The title's own slots of this table (`title_first`): what the
             // draw reads of them it brings up to date here, in the dynamic
             // slots.
@@ -6032,6 +6273,182 @@ struct FreshTable {
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
+/// Current-frame descriptor sharing, adapted from VIctory-NVIDIA. Deferred
+/// constant uploads and descriptors with mutable host bindings stay private.
+fn shared_tables() -> bool {
+    crate::asked_for!("VICTORY_SHARED_TABLES")
+}
+
+fn same_tables() -> bool {
+    crate::asked_for!("VICTORY_SAME_TABLES")
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SharedKey {
+    heap_id: u64,
+    source: u64,
+    slots: u32,
+    hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SharedDescriptor {
+    record: Option<[u32; 3]>,
+    raw: Option<usize>,
+}
+
+struct SharedSlot {
+    descriptor: SharedDescriptor,
+    view: Option<View>,
+    // Keep the exact copy alive while descriptors are made and this list's
+    // reads are recorded. Thereafter the dynamic descriptor holds it.
+    _copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+fn capture_shared_table(table: u64, n: u32) -> Option<Vec<SharedSlot>> {
+    let mut slots = Vec::with_capacity(n as usize);
+    let mut any_texture = false;
+    for offset in 0..n {
+        let handle = table + u64::from(offset) * 32;
+        let record = crate::descriptor::record_at(handle);
+        if let Some(words) = record {
+            let view = crate::descriptor::view_from_record(words)?;
+            let View::Shader(resource, _) = &view else { return None };
+            let copy = crate::resource::made_copy(*resource as This)?;
+            if copy.base != 0 || copy.tiled.is_some() {
+                return None;
+            }
+            let raw = Some(copy.texture.as_raw() as usize);
+            slots.push(SharedSlot { descriptor: SharedDescriptor { record, raw }, view: Some(view), _copy: Some(copy) });
+            any_texture = true;
+        } else {
+            slots.push(SharedSlot {
+                descriptor: SharedDescriptor { record: None, raw: None },
+                view: None,
+                _copy: None,
+            });
+        }
+    }
+    any_texture.then_some(slots)
+}
+
+fn shared_slots_match(slots: &[SharedSlot], mut raw_at: impl FnMut(u32) -> Option<usize>) -> bool {
+    slots.iter().enumerate().all(|(i, slot)| slot.descriptor.raw == raw_at(i as u32))
+}
+
+/// Re-record each list's own reads, transitions and title mirror operations
+/// even when it shares the immutable D3D12 descriptors.
+fn use_shared_views(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    table: u64,
+    group: &TableGroup,
+    selected: &[u32],
+    title_first: Option<u32>,
+    own: u32,
+    slots: &[SharedSlot],
+) {
+    let n = slots.len() as u32;
+    for (offset, slot) in slots.iter().enumerate() {
+        let k = offset as u32;
+        let entry = group.entry(k);
+        if let Some(title) = title_first
+            && (n <= 64 || (k < own && own <= 64) || entry.is_some())
+        {
+            host.slot_tabled(title + k);
+        }
+        let Some(view) = &slot.view else { continue };
+        let kind = entry.map(|u| u.kind).or_else(|| selected.binary_search(&k).ok().map(|_| ResourceType::Srv));
+        if let Some(kind) = kind {
+            readable(list, kind, view);
+        }
+        if let Some(title) = title_first {
+            host.texture_slot_tabled(title + k, kind.is_some());
+            if kind.is_some() {
+                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+            }
+        }
+    }
+}
+
+struct SharedTable {
+    heap: usize,
+    key: SharedKey,
+    first: u32,
+    descriptors: Box<[SharedDescriptor]>,
+}
+
+impl SharedTable {
+    fn matches(&self, slots: &[SharedSlot]) -> bool {
+        self.descriptors.iter().copied().eq(slots.iter().map(|slot| slot.descriptor))
+    }
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        crate::descriptor::release_dynamic(self.heap, self.key.heap_id, self.first, self.key.slots);
+    }
+}
+
+#[derive(Default)]
+struct SharedTables {
+    frame: u64,
+    slots: u32,
+    runs: std::collections::HashMap<SharedKey, std::sync::Arc<SharedTable>>,
+}
+
+static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex::new(None);
+
+impl SharedTables {
+    const PARKED_SLOTS: u32 = 8192;
+
+    fn with_frame<T>(f: impl FnOnce(&mut Self) -> T) -> T {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = crate::frame::current();
+        let cache = guard.get_or_insert_with(Self::default);
+        let old = (cache.frame != frame).then(|| {
+            cache.frame = frame;
+            cache.slots = 0;
+            std::mem::take(&mut cache.runs)
+        });
+        let result = f(cache);
+        drop(guard);
+        // Returning a dynamic run takes the heap registry lock.
+        drop(old);
+        result
+    }
+
+    fn find(key: SharedKey, slots: &[SharedSlot]) -> Option<std::sync::Arc<SharedTable>> {
+        Self::with_frame(|cache| cache.runs.get(&key).cloned()).filter(|table| table.matches(slots))
+    }
+
+    fn add(key: SharedKey, heap: usize, first: u32, slots: Vec<SharedSlot>) -> std::sync::Arc<SharedTable> {
+        let table = std::sync::Arc::new(SharedTable {
+            heap,
+            key,
+            first,
+            descriptors: slots.into_iter().map(|slot| slot.descriptor).collect(),
+        });
+        Self::with_frame(|cache| {
+            if cache.slots + key.slots <= Self::PARKED_SLOTS
+                && let std::collections::hash_map::Entry::Vacant(entry) = cache.runs.entry(key)
+            {
+                cache.slots += key.slots;
+                entry.insert(table.clone());
+            }
+        });
+        table
+    }
+
+    fn unpark() -> bool {
+        if !shared_tables() {
+            return false;
+        }
+        let old = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner()).take();
+        old.is_some_and(|cache| !cache.runs.is_empty())
+    }
+}
+
 /// Whether a table a list reads again, with nothing changed in the list
 /// since, is left as it is (`VICTORY_READY_ONCE=0`: every entry is gone
 /// through again at every draw).
@@ -6080,9 +6497,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -6376,6 +6791,66 @@ fn texspk_pass_ms() -> Option<u64> {
     })
 }
 
+/// `VICTORY_TEXSPK_PASS_PCT=<1..90>`: the share of the previous frame's
+/// duration a frame's runs of the pass over textures picked by index may
+/// take, in percent (unset, 0 or not a number: none; above 90: 90).
+fn texspk_pass_pct() -> Option<u64> {
+    static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_TEXSPK_PASS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&pct| pct > 0)
+            .map(|pct| pct.min(90))
+    })
+}
+
+/// The most a frame's runs of the pass may take with [`texspk_pass_pct`]
+/// set, in milliseconds.
+const PASS_PCT_MOST_MS: u64 = 250;
+
+/// The frame's cap in milliseconds for the pass over textures picked by
+/// index: `base` (`VICTORY_TEXSPK_PASS_MS`) alone without `pct`; with it
+/// the larger of `base` and `pct` percent of the previous frame's
+/// `prev_frame_ms`, from 1 to [`PASS_PCT_MOST_MS`], so that the budget grows
+/// when frames are long.
+fn pass_cap_ms(base: Option<u64>, pct: Option<u64>, prev_frame_ms: u64) -> Option<u64> {
+    let Some(pct) = pct else {
+        return base;
+    };
+    let scaled = prev_frame_ms.saturating_mul(pct) / 100;
+    Some(base.unwrap_or(0).max(scaled).clamp(1, PASS_PCT_MOST_MS))
+}
+
+/// The cap for the frame `frame` ([`pass_cap_ms`]). The previous frame's
+/// duration is the time between the first looks of two frames at it
+/// (spread over the frames between them), so it is only read here.
+fn texspk_cap_ms(frame: u64) -> Option<u64> {
+    let Some(pct) = texspk_pass_pct() else {
+        return texspk_pass_ms();
+    };
+    // The frame last seen, when it was first seen, and how long the one
+    // before it lasted.
+    static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static PREV_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let seen = SEEN.swap(frame, Ordering::Relaxed);
+    if seen != frame {
+        let since = SINCE.swap(now, Ordering::Relaxed);
+        if seen != u64::MAX {
+            PREV_MS.store(now.saturating_sub(since) / frame.saturating_sub(seen).max(1), Ordering::Relaxed);
+        }
+    }
+    let cap = pass_cap_ms(texspk_pass_ms(), Some(pct), PREV_MS.load(Ordering::Relaxed));
+    PASS_CAP_LAST.store(cap.unwrap_or(0), Ordering::Relaxed);
+    cap
+}
+
+/// The cap [`texspk_cap_ms`] gave last with `VICTORY_TEXSPK_PASS_PCT` set, for
+/// the log.
+pub(crate) static PASS_CAP_LAST: AtomicU64 = AtomicU64::new(0);
+
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
 /// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
 fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
@@ -6399,6 +6874,49 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// `VICTORY_TEXSPK_PASS_PCT` scales the frame's cap with the previous
+    /// frame's duration; without it the cap is the plain one.
+    #[test]
+    fn the_pass_cap_grows_with_long_frames() {
+        use super::pass_cap_ms;
+        // Unset: as before.
+        assert_eq!(pass_cap_ms(None, None, 500), None);
+        assert_eq!(pass_cap_ms(Some(6), None, 500), Some(6));
+        assert_eq!(pass_cap_ms(Some(600), None, 500), Some(600));
+        // A share of the last frame, or the plain cap if that is more.
+        assert_eq!(pass_cap_ms(Some(6), Some(30), 100), Some(30));
+        assert_eq!(pass_cap_ms(Some(6), Some(30), 10), Some(6));
+        assert_eq!(pass_cap_ms(None, Some(50), 80), Some(40));
+        // Never none or 0 with a share set, and never over 250 ms.
+        assert_eq!(pass_cap_ms(None, Some(10), 0), Some(1));
+        assert_eq!(pass_cap_ms(None, Some(90), 11_000), Some(250));
+        assert_eq!(pass_cap_ms(Some(1000), Some(10), 5), Some(250));
+        assert_eq!(pass_cap_ms(None, Some(90), u64::MAX), Some(250));
+    }
+
+    #[test]
+    fn shared_tables_reject_stale_generations_and_replaced_host_views() {
+        use super::{SharedDescriptor, SharedKey, SharedSlot, SharedTable, shared_slots_match};
+
+        let old = SharedDescriptor { record: Some([1, 4, 7]), raw: Some(8) };
+        let null = SharedDescriptor { record: None, raw: None };
+        let table = SharedTable {
+            heap: 0,
+            key: SharedKey { heap_id: 0, source: 0, slots: 2, hash: 1 },
+            first: 0,
+            descriptors: Box::new([old, null]),
+        };
+        let slot = |descriptor| SharedSlot { descriptor, view: None, _copy: None };
+        let mut current = [slot(old), slot(null)];
+        assert!(table.matches(&current));
+        assert!(shared_slots_match(&current, |index| (index == 0).then_some(8)));
+        assert!(!shared_slots_match(&current, |index| (index == 0).then_some(9)));
+        current[0].descriptor.record = Some([1, 4, 9]);
+        assert!(!table.matches(&current));
+        current[0].descriptor = SharedDescriptor { raw: Some(9), ..old };
+        assert!(!table.matches(&current));
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {

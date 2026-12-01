@@ -1860,8 +1860,8 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
+/// up to [`texture_floor_bytes`] bytes of them when physical VRAM has room,
+/// beyond that while the card's memory in use by this process is under nine tenths of the budget the system
 /// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
@@ -1869,15 +1869,15 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
-    // (With the tiles of the copies made level by level, whose own bytes
-    // count as none: `crate::tiles`.)
+    if let Some([budget, used, ..]) = memory
+        && !real_room(budget, used)
+    {
+        return false;
+    }
+    // With the tiles of the copies made level by level, whose own bytes
+    // count as none (`crate::tiles`).
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_limit() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -1892,6 +1892,38 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) => weighed(budget, used) < room_line(budget),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn texture_budget_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().and_then(|mb| mb.checked_mul(1 << 20))
+    })
+}
+
+/// Before the normal queue credit for unused pieces of texture heaps, keep
+/// physical headroom for allocations that cannot wait. The holes can be too
+/// small for the next texture and are not free space in DXGI's budget.
+/// From FoxHound 4349ab56 via VIctory-NVIDIA de2d4ba1 (GPL-3.0-or-later).
+#[cfg(windows)]
+fn real_room(budget: u64, used: u64) -> bool {
+    if real_budget_fits(budget, used) || !crate::toggled!("VICTORY_ROOM_REAL") {
+        return true;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(
+        in_use_mb = used >> 20,
+        budget_mb = budget >> 20,
+        "optional texture uploads leave 256 MB of physical VRAM free (VICTORY_ROOM_REAL)"
+    ));
+    false
+}
+
+#[cfg(any(windows, test))]
+fn real_budget_fits(budget: u64, used: u64) -> bool {
+    budget.saturating_sub(used) > 256 << 20
 }
 
 /// What [`room`] and the sweep ([`let_go_idle`]) weigh against the line, in
@@ -1938,8 +1970,9 @@ const POOL_BLOCK: u64 = 64 << 20;
 /// with the block, with what is kept for card copies of title buffers not
 /// made yet and with what is still to come of render targets
 /// ([`targets_to_come`]), stays within the queue's line ([`room_line`]).
-/// Always while the textures the title fills hold less than their floor
-/// ([`texture_floor_bytes`]), as [`room`]; and without the system's numbers.
+/// Also when the textures the title fills hold less than their floor
+/// ([`texture_floor_bytes`]) and there is physical VRAM headroom, as
+/// [`room`]; and without the system's numbers.
 ///
 /// The line and not the budget: the line is the budget less what is left
 /// for what the host makes with no room test, and the queue and the sweep
@@ -1954,8 +1987,9 @@ pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
         return true;
     };
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    let room = filled < texture_floor_bytes(Some(budget))
-        || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(), room_line(budget));
+    let room = real_room(budget, used.saturating_add(POOL_BLOCK))
+        && (filled < texture_floor_bytes(Some(budget))
+            || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(), room_line(budget)));
     crate::pool::note_full(!room);
     room
 }
@@ -2107,7 +2141,7 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// instead).
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 9]> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+    if texture_budget_limit().is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;
@@ -2659,27 +2693,26 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     })
 }
 
-/// How many bytes over `percent` of `budget` the card's `used` is.
+/// Returns whether eviction is on and how many bytes to free. It starts
+/// over `high` bytes and stops at `low`, with a cap on each pass.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn excess(budget: u64, used: u64, percent: u64) -> u64 {
-    used.saturating_sub(budget / 100 * percent)
-}
-
-/// What a [`slot_evict`] pass does, with the card's `used` bytes of
-/// `budget`: whether eviction is on from here (`evicting`: it was on after
-/// the last pass) and how many bytes to let go now. It starts once the card
-/// is over `high` percent, then lets go of the excess over `low` percent,
-/// at most `cap` a pass, until it is under `low`, and stops: the card does
-/// not sit on one line, freeing and making copies again every second.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
-    if !evicting && used <= budget / 100 * high {
+fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= high {
         return (false, 0);
     }
-    match excess(budget, used, low) {
+    match used.saturating_sub(low) {
         0 => (false, 0),
         need => (true, need.min(cap)),
     }
+}
+
+/// Match the automatic queue's exact budget boundary and leave room to
+/// stream again before eviction starts. From VIctory-NVIDIA 2fb0d44d.
+#[cfg(any(windows, test))]
+fn slot_queue_lines(budget: u64, line: u64, high: u64, low: u64) -> (u64, u64) {
+    let percent = budget / 100;
+    let high = (percent * high).min(line.saturating_sub(1));
+    (high, (percent * low).min(high.saturating_sub(percent * 5)))
 }
 
 /// The latest frame of `ring` (frame, milliseconds, oldest first) at or
@@ -2755,11 +2788,24 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
-    let high = high.min(line_pct);
-    let low = low.min(high.saturating_sub(5).max(40));
-    let used = used.saturating_sub(crate::pool::texture_room());
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+    // When the queue counts space reserved for render targets and buffer
+    // copies, eviction must count it too. Otherwise both can sit at their
+    // respective lines indefinitely with new textures waiting (#3829).
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let align = crate::toggled!("VICTORY_SLOT_EVICT_KEPT")
+        && texture_budget_limit().is_none()
+        && filled >= texture_floor_bytes(Some(budget));
+    let line = room_line(budget);
+    let (used, high, low) = if align {
+        let (high, low) = slot_queue_lines(budget, line, high, low);
+        (weighed(budget, used), high, low)
+    } else {
+        let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(5).max(40));
+        (used.saturating_sub(crate::pool::texture_room()), budget / 100 * high, budget / 100 * low)
+    };
+    let (on, need) = slot_plan(EVICTING.load(Relaxed), used, high, low, cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     if need == 0 {
@@ -2808,12 +2854,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     for at in oldest_covering(copies, need) {
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (raw, slots) = &slots[&at];
+        let (reset, changed) = crate::descriptor::evict_slots(at, *raw, slots, frame, cutoff);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
+            let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && windows::core::Interface::as_raw(&host.texture) as usize == *raw
             });
             if idle {
                 // As the sweep lets a copy go (`let_go_idle`).
@@ -3091,6 +3140,30 @@ pub(crate) fn host_resource<'a>(
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+/// A reference to title texture `this` held until the handle is dropped,
+/// unless it is being released (`VICTORY_TEXSPK_PREP`: the thread that makes
+/// its host copy holds the texture meanwhile).
+#[cfg(windows)]
+pub(crate) fn pin(this: This) -> Option<Held> {
+    (!this.is_null() && crate::object::add_ref_alive(this)).then(|| Held(this))
+}
+
+/// Makes the host copy of title texture `this` on the calling thread
+/// (`crate::texture::prep`), under the conditions the texture pass makes it
+/// under: the card has room ([`room_lately`]), the commit reserve holds, and
+/// a block has a place for it or may be made (`crate::pool::waiting`: else it
+/// waits). Whether the texture has a host copy now.
+#[cfg(windows)]
+pub(crate) fn prepare_host(this: This) -> bool {
+    if !host_waits(this) {
+        return hosted(this, false).is_some();
+    }
+    if !room_lately() || !crate::residency::admit_texture_pass(false) {
+        return false;
+    }
+    crate::pool::waiting(|| hosted(this, true).is_some()).0
 }
 
 /// Whether `this` is a valid title resource created by this runtime.
@@ -4055,19 +4128,38 @@ mod tests {
     /// the card is under the low one.
     #[test]
     fn slot_eviction_starts_high_and_stops_low() {
-        let (budget, high, low, cap) = (1000, 85, 75, 50);
+        let (high, low, cap) = (850, 750, 50);
         // Idle between the lines: nothing.
-        assert_eq!(slot_plan(false, budget, 800, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 850, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 800, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 850, high, low, cap), (false, 0));
         // Over the high line: on, down toward the low one, capped.
-        assert_eq!(slot_plan(false, budget, 900, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(false, budget, 860, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 900, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 860, high, low, cap), (true, 50));
         // On, between the lines: it goes on (the line it stops at is the low one).
-        assert_eq!(slot_plan(true, budget, 800, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(true, budget, 770, high, low, cap), (true, 20));
+        assert_eq!(slot_plan(true, 800, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(true, 770, high, low, cap), (true, 20));
         // Under the low line: off, and it stays off until the high one again.
-        assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(true, 750, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 840, high, low, cap), (false, 0));
+    }
+
+    #[test]
+    fn slot_eviction_starts_when_the_queue_refuses_room_at_its_exact_byte_line() {
+        let (high, low) = slot_queue_lines(10_003, 8_003, 85, 80);
+        assert_eq!((high, low), (8_002, 7_502));
+        assert_eq!(slot_plan(false, 8_002, high, low, 200), (false, 0));
+        assert_eq!(slot_plan(false, 8_003, high, low, 200), (true, 200));
+        assert_eq!(slot_plan(true, 7_502, high, low, 200), (false, 0));
+    }
+
+    #[test]
+    fn the_real_texture_budget_blocks_at_the_headroom_boundary() {
+        const MB: u64 = 1 << 20;
+        let budget = 10_201 * MB;
+        let boundary = budget - 256 * MB;
+        assert!(real_budget_fits(budget, boundary - 1));
+        assert!(!real_budget_fits(budget, boundary));
+        assert!(!real_budget_fits(budget, budget + 1));
     }
 
     #[test]

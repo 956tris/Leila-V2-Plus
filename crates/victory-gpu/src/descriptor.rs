@@ -1560,10 +1560,20 @@ pub(crate) fn make_waiting() {
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 
+/// Identity of a descriptor at the time of the eviction scan.
+#[cfg(windows)]
+pub(crate) struct EvictionSlot {
+    heap: usize,
+    heap_id: u64,
+    index: u32,
+    key: u64,
+}
+
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
-/// again by itself (`HostHeap::slots_showing`), with those slots as (heap,
-/// index). A texture any other slot shows is left out (the third result
+/// again by itself (`HostHeap::slots_showing`), with their host copy and
+/// descriptor identities.
+/// A texture any other slot shows is left out (the third result
 /// counts them). So is one any of whose slots a draw's table showed after
 /// frame `cutoff` (the second result counts them): a texture drawn through
 /// a table every frame never asks for its host copy again, so its last use
@@ -1574,25 +1584,29 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+) -> (std::collections::HashMap<usize, (usize, Vec<EvictionSlot>)>, u64, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let heaps = match SHADER_HEAPS.try_read() {
+            Ok(heaps) => heaps,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return (std::collections::HashMap::new(), 0, 0),
+        };
         for &(_, _, at) in heaps.iter() {
             // SAFETY: a registered heap, live while the lock is held.
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, key, ok, lately) in host.slots_showing(&set, frame, cutoff) {
                 if lately {
                     seen.insert(raw);
                 }
                 if ok {
-                    by_texture.entry(raw).or_default().push((at, index));
+                    by_texture.entry(raw).or_default().push(EvictionSlot { heap: at, heap_id: host.id(), index, key });
                 } else {
                     blocked.insert(raw);
                 }
@@ -1602,7 +1616,7 @@ pub(crate) fn evictable_slots(
     let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
     by_texture.retain(|raw, _| !blocked.contains(raw) && !seen.contains(raw));
     (
-        by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
+        by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, (raw, slots)))).collect(),
         kept,
         blocked.len() as u64,
     )
@@ -1611,32 +1625,49 @@ pub(crate) fn evictable_slots(
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
-/// Returns how many were made. Called before the host copy is let go.
+/// Returns how many were reset and whether the host copy must stay because
+/// a slot was busy or changed. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
-    let mut n = 0;
-    for &(at, index) in slots {
+pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> (u64, bool) {
+    let mut changed = false;
+    let mut reset = Vec::new();
+    {
         // (The heap stays while the lock is held: `mirror`.)
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        if !heaps.iter().any(|&(_, _, h)| h == at) {
-            continue;
-        }
-        // SAFETY: a registered heap, live while the lock is held.
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
-            continue;
+        let heaps = match SHADER_HEAPS.try_read() {
+            Ok(heaps) => heaps,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return (0, true),
         };
-        if host.texture_slot_evicted(index) {
-            drop(heaps);
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            let handles = waiting.entry(resource).or_default();
+        for slot in slots {
+            if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+                continue;
+            }
+            // SAFETY: a registered heap, live while the lock is held.
+            let heap = unsafe { &*(slot.heap as *const Heap) };
+            let (Some(handle), Some(Some(host))) = (heap.handle(slot.index), heap.host.get()) else {
+                continue;
+            };
+            match host.texture_slot_evicted(slot, raw, frame, cutoff) {
+                Some(true) => reset.push(handle),
+                Some(false) => {}
+                None => {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    let n = reset.len() as u64;
+    if n != 0 {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let handles = waiting.entry(resource).or_default();
+        for handle in reset {
             if !handles.contains(&handle) {
                 handles.push(handle);
             }
-            n += 1;
         }
     }
-    n
+    (n, changed)
 }
 
 fn record(handle: u64, view: View) {
@@ -1700,6 +1731,13 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// Resolves captured descriptor words using the same generation check as
+/// a live view lookup.
+#[cfg(windows)]
+pub(crate) fn view_from_record([tag, index, generation]: [u32; 3]) -> Option<View> {
+    (tag == VIEW_TAG).then(|| view_at(index, generation)).flatten()
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

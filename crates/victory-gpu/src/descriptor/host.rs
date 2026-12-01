@@ -62,11 +62,21 @@ impl Slots {
 
     /// Those that `which` says, in order.
     fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
-        }
-        out
+        self.iter().filter(|&slot| which(slot)).collect()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().enumerate().flat_map(|(n, bits)| {
+            let mut bits = bits.load(std::sync::atomic::Ordering::Acquire);
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let slot = n as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(slot)
+            })
+        })
     }
 
     /// All of them, and none is left.
@@ -107,6 +117,14 @@ impl Made {
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -173,6 +191,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Slots holding a resource, including dynamic slots. Keeps eviction
+    /// from taking a lock for every unpopulated slot of a large view heap.
+    kept_slots: Slots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1550,6 +1571,30 @@ pub(crate) enum Told {
     Held(u64),
 }
 
+/// Whether the slots due that were not looked at before are served newest
+/// write first, and no oldest in turns (`VICTORY_TEXSPK_PRIORITY=1`; off).
+/// The title writes a slot's view when it records the draws that read it, so
+/// the newest writes are what this frame's draws, and the last frame's, pick
+/// by index: with 20,000 slots due in a cutscene the oldest ones, served in
+/// every second place, were the ones nothing on the screen read any more.
+/// (The shaders pick by a computed index: no draw says which slot it read,
+/// the write is the stamp there is.)
+pub(crate) fn texspk_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXSPK_PRIORITY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Slots served in [`texspk_priority`]'s order (not those looked at before),
+/// since the last 5-second line.
+pub(crate) static TEXSPK_PRIORITY_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Pushes onto `order` up to `max` of `fresh` (sorted by write, newest
+/// first), in that order.
+fn newest_first(fresh: &[(u64, u32, u64)], max: usize, order: &mut Vec<(u32, u64)>) {
+    let room = max.saturating_sub(order.len());
+    order.extend(fresh.iter().take(room).map(|&(_, index, write)| (index, write)));
+}
+
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
 /// (frame written, slot, write number) of those looked at before, with what
 /// [`TextureQueue::checked`] says of them, and of the others.
@@ -1569,12 +1614,27 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_as(max, texspk_priority())
+    }
+
+    /// [`Due::ordered`]; `priority` (`VICTORY_TEXSPK_PRIORITY=1`): the
+    /// others newest write first all the way down, none of the oldest in
+    /// turns ([`newest_first`]).
+    fn ordered_as(self, max: usize, priority: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due { mut again, mut fresh } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        if priority {
+            let before = order.len();
+            newest_first(&fresh, max, &mut order);
+            TEXSPK_PRIORITY_SLOTS.fetch_add(order.len().saturating_sub(before) as u64, Ordering::Relaxed);
+            order.truncate(max);
+            known.resize(order.len(), None);
+            return (order, known);
+        }
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -2329,6 +2389,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_slots: Slots::new((count + extra) as usize),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3379,8 +3440,8 @@ impl HostHeap {
     /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`; memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0):
     /// every slot (title or dynamic) showing one of the host textures `raws`
-    /// (raw pointers), as (index, raw, whether letting it go is safe, whether
-    /// a draw's table showed it after frame `cutoff`). Safe: a title slot a
+    /// (raw pointers), with its index and view key, whether letting it go is
+    /// safe, and whether a draw's table showed it after `cutoff`. Safe: a title slot a
     /// draw read through a table lately, which that draw makes again by
     /// itself (`HostHeap::mirror_after`). Slots only shaders pick by index
     /// (nothing would make them again) and dynamic ones (a list not yet
@@ -3393,21 +3454,19 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool)> {
-        self.kept
+    ) -> Vec<(u32, usize, u64, bool, bool)> {
+        self.kept_slots
             .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let ok = i < self.count && !self.sampler && tabled_out() && self.tabled_stamp(i) != 0;
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
-                })
+            .filter_map(|index| {
+                let raw = self.raw_in(index)?;
+                if !raws.contains(&raw) {
+                    return None;
+                }
+                let stamp = self.tabled_stamp(index);
+                let ok = index < self.count && !self.sampler && tabled_out() && stamp != 0;
+                // Dynamic slots have no Made key. Report those as blockers.
+                let key = self.made.get(index).unwrap_or(0);
+                Some((index, raw, key, ok, seen_since(stamp, cutoff, frame)))
             })
             .collect()
     }
@@ -3416,16 +3475,27 @@ impl HostHeap {
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
-        let _made = self.made.lock(index);
-        if self.made.get(index).is_none_or(|key| key == 0) {
-            return false;
+    /// there and goes now. True if the slot was reset. `None` keeps the
+    /// copy when the plan no longer matches or another thread is making
+    /// the slot. A maker may be waiting for the caller's texture-table lock
+    /// (VIctory-NVIDIA 8c82f6e4, 846517fd, 40e39dbf).
+    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize, frame: u64, cutoff: u64) -> Option<bool> {
+        let index = slot.index;
+        if self.id != slot.heap_id || index >= self.count || self.sampler {
+            return None;
+        }
+        let _made = self.made.try_lock(index)?;
+        if self.raw_in(index) != Some(raw) {
+            return Some(false);
+        }
+        let stamp = self.tabled_stamp(index);
+        if slot.key == 0 || self.made.get(index) != Some(slot.key) || stamp == 0 || seen_since(stamp, cutoff, frame) {
+            return None;
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
-        true
+        Some(true)
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -3917,6 +3987,11 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            if slot.is_none() {
+                self.kept_slots.put(index);
+            } else if resource.is_none() {
+                self.kept_slots.remove(index);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3929,6 +4004,12 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn raw_in(&self, index: u32) -> Option<usize> {
+        use windows::core::Interface;
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(slot.as_ref()?.as_raw() as usize)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -5952,6 +6033,39 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn slot_eviction_keeps_busy_changed_and_dynamic_descriptors() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let (buffer, _) = h.upload_buffer(256).expect("host buffer for eviction test");
+        let raw = buffer.as_raw() as usize;
+        let planned = super::super::EvictionSlot { heap: 0, heap_id: heap.id(), index: 0, key: 1 };
+        heap.keep(0, Some(buffer.clone()));
+        heap.made.set(0, 1);
+        heap.tabled_in_as(0, false, 2, false);
+        {
+            let _busy = heap.made.lock(0);
+            assert_eq!(heap.texture_slot_evicted(&planned, raw, 5, 3), None);
+        }
+        assert_eq!(heap.raw_in(0), Some(raw));
+        assert_eq!(heap.texture_slot_evicted(&planned, raw, 5, 1), None);
+        heap.made.set(0, 2);
+        assert_eq!(heap.texture_slot_evicted(&planned, raw, 5, 3), None);
+        heap.made.set(0, 0);
+        assert_eq!(heap.texture_slot_evicted(&planned, raw, 5, 3), None);
+        heap.keep(0, None);
+        assert_eq!(heap.texture_slot_evicted(&planned, raw, 5, 3), Some(false));
+
+        let dynamic = heap.dynamic(1).expect("dynamic descriptor");
+        heap.keep(dynamic, Some(buffer));
+        assert_eq!(
+            heap.slots_showing(&std::collections::HashSet::from([raw]), 5, 3),
+            [(dynamic, raw, 0, false, false)]
+        );
+    }
+
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
         (range.map(|v| (v.first, v.elements)), cut)
@@ -6494,6 +6608,35 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// With `VICTORY_TEXSPK_PRIORITY` the slots not looked at before are
+    /// served newest write first, none of the oldest in turns; the ones
+    /// looked at before still go first, and `max` still bounds the list.
+    #[test]
+    fn the_priority_order_serves_the_newest_writes_first() {
+        let mut q = TextureQueue::default();
+        for i in 0..8u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        q.written(5, 9, 0, false);
+        let order = |q: &TextureQueue, max: usize| -> Vec<u32> {
+            let (due, _) = q.due_and_census(9);
+            due.ordered_as(max, true).0.into_iter().map(|d| d.0).collect()
+        };
+        assert_eq!(order(&q, 100), [5, 17, 16, 15, 14, 13, 12, 11, 10]);
+        assert_eq!(order(&q, 3), [5, 17, 16]);
+        assert!(order(&q, 0).is_empty());
+        // Slot 12 was looked at before: first, as in the plain order.
+        let w12 = q.due(9, 100).iter().find(|d| d.0 == 12).unwrap().1;
+        q.later(12, w12, 9, 4);
+        let (due, _) = q.due_and_census(11);
+        let order: Vec<u32> = due.ordered_as(100, true).0.into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [12, 5, 17, 16, 15, 14, 13, 11, 10]);
+        // The plain order is as it was.
+        let (due, _) = q.due_and_census(11);
+        let plain: Vec<u32> = due.ordered_as(100, false).0.into_iter().map(|d| d.0).collect();
+        assert_eq!(plain, [12, 5, 10, 17, 11, 16, 13, 15, 14]);
     }
 
     /// The queue of textures picked by index serves the slots looked at

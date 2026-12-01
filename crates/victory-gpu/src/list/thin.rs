@@ -64,6 +64,7 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    last_binding: Option<usize>,
     closed: bool,
     submitted: bool,
 }
@@ -84,6 +85,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_binding = None;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -100,7 +102,22 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
+        let header = op | (args.len() as u64) << 16;
+        // Repeated state bindings in the same chunk need only one native
+        // call. Draws, copies and synchronization stay in the stream.
+        if coalesce_bindings() && op <= Plain::SET_PIPELINE as u64 {
+            if let Some(at) = self.last_binding
+                && self.words[at] == header
+                && self.words[at + 1..] == *args
+            {
+                REPEATED_BINDINGS.fetch_add(1, Relaxed);
+                return;
+            }
+            self.last_binding = Some(self.words.len());
+        } else {
+            self.last_binding = None;
+        }
+        self.words.push(header);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
             self.hand_over();
@@ -112,6 +129,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.last_binding = None;
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -137,6 +155,7 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        self.last_binding = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -170,7 +189,14 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
+static REPEATED_BINDINGS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The consecutive state-binding coalescing from VIctory-NVIDIA.
+fn coalesce_bindings() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_COALESCE"))
+}
 /// Recordings held back ([`gate`]), the oldest first, and how many: they are
 /// among neither [`READY`] nor the threads, and stay `scheduled`.
 static PARKED: Mutex<Vec<Arc<Recording>>> = Mutex::new(Vec::new());
@@ -510,12 +536,13 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; {:.0} repeated bindings omitted",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        REPEATED_BINDINGS.swap(0, Relaxed) as f64 / frames,
     );
     let h: Vec<f64> = HELD_BACK.iter().map(|h| h.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(

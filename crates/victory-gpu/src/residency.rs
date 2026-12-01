@@ -15,6 +15,39 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// Process and GPU memory counters are different accounting domains. Log
+/// each alongside active mirror backing so a pressure capture can tell
+/// private commit from local and nonlocal D3D residency.
+pub(crate) fn memory_line() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(status) = memory_status() else { return };
+    let Some(host) = crate::host::host() else { return };
+    let mut counts = PROCESS_MEMORY_COUNTERS_EX::default();
+    counts.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: GetCurrentProcess refers to this process and the extended
+    // structure is valid for cb bytes.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counts).cast(), counts.cb) } == 0 {
+        return;
+    }
+    let memory = host.video_memory_groups();
+    let mib = |group: usize, field: usize| memory.map(|groups| groups[group][field] >> 20);
+    let [snapshot_reserved, snapshot_committed] = crate::shadow::snapshot_backing();
+    tracing::info!(
+        working_mib = counts.WorkingSetSize >> 20,
+        private_mib = counts.PrivateUsage >> 20,
+        free_physical_mib = status.ullAvailPhys >> 20,
+        system_commit_available_mib = status.ullAvailPageFile >> 20,
+        local_used_mib = ?mib(0, 1),
+        local_budget_mib = ?mib(0, 0),
+        nonlocal_used_mib = ?mib(1, 1),
+        nonlocal_budget_mib = ?mib(1, 0),
+        sparse_snapshot_reserved_mib = snapshot_reserved >> 20,
+        sparse_snapshot_committed_mib = snapshot_committed >> 20,
+        "memory accounting during gameplay"
+    );
+}
+
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
 /// grow by ([`commit_growth`]).
@@ -240,6 +273,14 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+}
+
+/// On hosts with under 24 GiB, idle shared buffers compete for the same
+/// physical memory and Windows GPU budget as the title. From VIctory-NVIDIA
+/// 158d3177, after a 16 GiB host exhausted its shared GPU budget on world load.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {

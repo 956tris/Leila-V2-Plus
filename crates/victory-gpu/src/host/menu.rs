@@ -359,6 +359,7 @@ fn fps_line() -> Option<String> {
         return None;
     }
     Some(match crate::streamline::shown_per_frame() {
+        _ if crate::streamline::fsr::active() => format!("BASE: {fps:.1}  FSR 3: 2X ON"),
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     })

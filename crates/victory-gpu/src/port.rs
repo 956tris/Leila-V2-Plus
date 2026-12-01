@@ -225,6 +225,196 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
 }
 
+/// `VICTORY_PORT_WINDOWS=1` (off by default): windows of title memory
+/// outside buffers anywhere in the title's page pool, not only in its 32-bit
+/// graphics memory, are used in place ([`place_window`]) instead of being
+/// copied.
+///
+/// Why: a window the card has no room for (`VICTORY_CARD_WINDOWS_MB`) is
+/// copied into upload memory in the PC and the card reads that copy over
+/// the bus (`crate::shadow::loose`). Measured on a 16 GB PC (RX 6700 XT,
+/// the opening cutscene): 7.7 GB of such copies made in two minutes and
+/// 10 GB of write-combined memory of ours at once beside the title's own
+/// 11 GB, the PC out of memory and the title paged out to 1 GB. In place the
+/// card reads the same bytes over the same bus from the title's own pages:
+/// nothing copied, sent up, compared or fetched back, and no memory of ours.
+///
+/// How: the window's pages, one run of a section, are opened as a host heap
+/// of their own on our view of the whole section (`crate::inplace::beside`,
+/// mapped once per section and kept), so nothing new is mapped per window
+/// and the title's own views stay free to change. The heap holds the pages
+/// in the PC's memory while the window lives; it goes with the window (when
+/// the window idles, or when the title maps other pages there:
+/// `crate::inplace::title_memory_freeing`), after the lists that name it.
+/// At most `VICTORY_PORT_WINDOWS_MB` (3,072) bytes of windows are in place
+/// at once (with `VICTORY_INPLACE`'s); past it, or if the memory is not one
+/// committed run of a section or the host refuses, a copy as before.
+///
+/// What it assumes is what renderer port 1 assumes (see the module's head):
+/// the CPU steps of ours that read such memory read what the title's CPU
+/// wrote. Title buffers are left as they were (`VICTORY_INPLACE=2`, which
+/// puts them in place too, broke the picture under the relay).
+pub(crate) fn windows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PORT_WINDOWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(most_mb = windows_most() >> 20, "windows of the title's page pool used in place (VICTORY_PORT_WINDOWS)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_PORT_WINDOWS_MB` in bytes (3,072 MB; 64 to 12,288).
+fn windows_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PORT_WINDOWS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(3072, |mb| mb.clamp(64, 12_288))
+            << 20
+    })
+}
+
+/// Since the start ([`place_window`]): windows placed, their bytes; turned
+/// down because not one run of a section (or no view of ours of it), not
+/// committed, refused by the host, no buffer, over [`windows_most`].
+static WINDOWS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A window of title memory `[start, start + len)` in place, if
+/// [`windows_on`] and it fits ([`windows_most`]): a buffer placed in a heap
+/// opened on its pages. `None` leaves the caller to make a copy, as before.
+/// Memory renderer port 1 takes ([`wanted`]) is left to [`place_for`].
+pub(crate) fn place_window(start: u64, len: u64) -> Option<Placed> {
+    if !windows_on() || len == 0 || wanted(start, len) {
+        return None;
+    }
+    if crate::inplace::windows_live_bytes() + len > windows_most() {
+        WINDOWS[6].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    match place_window_in(&host.device, start, len) {
+        Ok(placed) => {
+            crate::inplace::counted(true, len);
+            let n = WINDOWS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            WINDOWS[1].fetch_add(len, Ordering::Relaxed);
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(start = format_args!("{start:#x}"), len, n, "a window of the title's page pool in place (VICTORY_PORT_WINDOWS)");
+            }
+            Some(placed)
+        }
+        Err((at, why)) => {
+            let n = WINDOWS[at].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::debug!(start = format_args!("{start:#x}"), len, why, "a window of the title's page pool not in place: a copy as before");
+            }
+            None
+        }
+    }
+}
+
+/// [`place_window`]'s work: the 64 KiB pages holding `[start, start + len)`
+/// opened as a heap on our view of their section, and one buffer over them.
+/// `Err` with the [`WINDOWS`] statistic to count and why.
+pub(crate) fn place_window_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    let at = start & !(K64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64);
+    let bytes = (end - at) as usize;
+    // Our address of the same pages, if all of them are one run of one
+    // section (`None`: scattered pages, holes, private memory, no view).
+    let Some(ours) = crate::inplace::beside(at as usize, bytes) else {
+        return Err((2, format!("not one run of a section: {:?}", cover(at as usize, bytes))));
+    };
+    if ours % K64 as usize != 0 {
+        return Err((2, format!("our view of the pages at {ours:#x} is not on a 64 KiB page")));
+    }
+    if !committed(ours, bytes) {
+        return Err((3, "pages of the window are not committed".to_owned()));
+    }
+    let heap = crate::inplace::open(device, crate::inplace::From::Part(ours, bytes)).map_err(|e| (4, format!("refused by the host: {e}")))?;
+    let buffer = crate::inplace::place(device, &heap, 0, bytes as u64).map_err(|e| (5, format!("no buffer placed: {e}")))?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed { buffer, heap, gpu, bias: start - at })
+}
+
+/// Whether a window in place over `[start, start + len)` is one of
+/// [`place_window`]'s (with [`windows_on`], outside renderer port 1's
+/// memory), whose shader writes are noted ([`windows_written`]).
+pub(crate) fn is_window_in_place(start: u64, len: u64) -> bool {
+    windows_on() && !wanted(start, len)
+}
+
+/// Since the last frame-rate line: ranges of windows in place that shaders
+/// wrote, noted after their lists ran, and their bytes.
+static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The 4 KiB pages (by number) of `ranges` (start, end), in order, each
+/// once; and the ranges joined where they touch.
+fn pages_of(ranges: &[(usize, usize)]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|r| r.1 > r.0).collect();
+    sorted.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    let mut pages = Vec::new();
+    for &(a, b) in &joined {
+        for page in a / 4096..b.div_ceil(4096) {
+            if pages.last() != Some(&page) {
+                pages.push(page);
+            }
+        }
+    }
+    (pages, joined.into_iter().map(|(a, b)| (a, b - a)).collect())
+}
+
+/// After a list ran: what its shaders wrote of title memory through windows
+/// in place ([`crate::host::HostList::defer_in_place_write`]) is noted as
+/// written beside the guards, as the landing of a copy's fetched bytes is
+/// (`crate::watch::landed_beside`): copies of the same bytes elsewhere (a
+/// title buffer, a texture, the same pages at another address) take them
+/// again, and placed textures there are looked at again. The whole declared
+/// range counts as written: what in it changed is not known.
+pub(crate) fn windows_written(ranges: &[(usize, usize)]) {
+    let (pages, spans) = pages_of(ranges);
+    if pages.is_empty() {
+        return;
+    }
+    WRITTEN[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    WRITTEN[1].fetch_add(spans.iter().map(|s| s.1 as u64).sum(), Ordering::Relaxed);
+    crate::watch::landed_beside(&pages, &spans);
+}
+
+/// For the frame-rate line, with [`windows_on`].
+fn log_windows() {
+    let written = [WRITTEN[0].swap(0, Ordering::Relaxed), WRITTEN[1].swap(0, Ordering::Relaxed)];
+    tracing::info!(
+        ranges = written[0],
+        mb = written[1] >> 20,
+        "windows of the title's page pool in place: shader writes noted since the last line (VICTORY_PORT_WINDOWS)"
+    );
+    let s: Vec<u64> = WINDOWS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    tracing::info!(
+        "windows of the title's page pool in place (VICTORY_PORT_WINDOWS): {} MB now (of at most {} MB, with VICTORY_INPLACE's); since the start {} placed \
+         ({} MB); turned down, copied as before: {} not one run of a section, {} not committed, {} by the host, {} no buffer, {} over the most",
+        crate::inplace::windows_live_bytes() >> 20,
+        windows_most() >> 20,
+        s[0],
+        s[1] >> 20,
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+    );
+}
+
 /// Whether every page of `[at, at + len)` is committed.
 fn committed(at: usize, len: usize) -> bool {
     let mut here = at;
@@ -286,6 +476,9 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    if windows_on() {
+        log_windows();
+    }
     if !on() {
         return;
     }
@@ -314,6 +507,66 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Written ranges become each 4 KiB page once, in order, and the
+    /// ranges joined where they overlap or touch.
+    #[test]
+    fn written_window_ranges_become_their_pages_once() {
+        let (pages, spans) = pages_of(&[(0x5000, 0x5010), (0x1000, 0x3000), (0x2800, 0x4000), (0x9000, 0x9000)]);
+        assert_eq!(pages, vec![1, 2, 3, 5]);
+        assert_eq!(spans, vec![(0x1000, 0x3000), (0x5000, 0x10)]);
+        let (pages, spans) = pages_of(&[]);
+        assert!(pages.is_empty() && spans.is_empty());
+    }
+
+    /// A window of a reserved section mapped as `xmem` maps physical pages
+    /// is opened on our view of the whole section: the card reads what the
+    /// title's view shows and its writes show there.
+    #[test]
+    fn warp_a_window_of_the_page_pool_is_used_in_place_through_our_view_of_its_section() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        const K: usize = 64 << 10;
+        // SAFETY (the whole test): the section and views made here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                0,
+                8 * K as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, 8 * K as u64, false);
+            let view = mem::MapViewOfFile3(section, process, std::ptr::null(), 0, 8 * K, 0, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+            assert!(!mem::VirtualAlloc(view.Value, 8 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            let base = view.Value as usize;
+            crate::title_memory_remapped(base, 8 * K);
+            crate::inplace::title_memory_view(base, 8 * K, section as usize, 0);
+            let (start, len) = ((base + K + 0x80) as u64, 3 * K as u64);
+            let placed = place_window_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x80);
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 13 + 5) as u8;
+            }
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "the card reads the title's bytes");
+            rig.store(&placed.buffer, placed.bias + K as u64, &[0xa5; 512]).unwrap();
+            assert!(std::slice::from_raw_parts((start + K as u64) as *const u8, 512).iter().all(|&b| b == 0xa5), "the card's write shows in the title's view");
+            drop(placed);
+            crate::title_memory_remapped(base, 8 * K);
+            mem::UnmapViewOfFile2(process, view, 0);
+            crate::inplace::title_memory_section_gone(section as usize);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
 
     /// Only the title's 32-bit memory is asked for.
     #[test]

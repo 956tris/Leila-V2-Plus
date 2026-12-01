@@ -47,7 +47,11 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        std::env::var("VICTORY_BUFFERS_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| if crate::residency::small_host_ram() { 512 } else { 4096 })
+            .min(16384)
     })
 }
 
@@ -149,6 +153,12 @@ fn fill() {
                 want = first().min(KEPT);
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            continue;
+        }
+        // Existing buffers remain available, but speculative allocations
+        // should leave shared memory and commit for the title's live work.
+        if crate::residency::pressured() || crate::residency::critical_commit() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
         if more_shared

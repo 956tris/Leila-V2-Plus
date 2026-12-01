@@ -61,6 +61,21 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Graphics page permissions reported by XMemVirtualAlloc.
+const GPU_PROTECTION: u32 = 0x7f800;
+const GPU_READ_ONLY: u32 = 0x1000;
+const GPU_EXECUTE: u32 = 0x4000;
+const GPU_EXECUTE_READ: u32 = 0x8000;
+
+fn note_gpu_protection(at: *mut c_void, len: usize, protect: u32) {
+    if !at.is_null() {
+        victory_gpu::title_gpu_protection(
+            at as usize,
+            len,
+            matches!(protect & GPU_PROTECTION, GPU_READ_ONLY | GPU_EXECUTE | GPU_EXECUTE_READ),
+        );
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -119,6 +134,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            note_gpu_protection(base, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -188,6 +204,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    note_gpu_protection(at, size, asked);
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -1802,6 +1819,7 @@ impl Op {
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     for op in &mut ops {
+        victory_gpu::forget_title_gpu_protection(op.at, PAGE);
         let there = physical
             .views
             .range(..=op.at)
@@ -2139,6 +2157,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // A remap may reuse the address for pages with unknown graphics
+    // permissions. Never infer protection from a mapped physical alias.
+    victory_gpu::forget_title_gpu_protection(base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -2802,6 +2823,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        if !address.is_null() {
+            victory_gpu::forget_title_gpu_protection(address as usize, size);
+        }
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
@@ -2822,6 +2846,10 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
+    if size != 0 && !address.is_null() {
+        // Host VirtualProtect has no reliable console graphics permission.
+        victory_gpu::forget_title_gpu_protection(address as usize, size);
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualProtect(address, size, protect, old) }
 }
@@ -2830,14 +2858,14 @@ pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    let query = crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize };
+    let protect = crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize };
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: soft.then_some(query).into_iter().chain(
+            (soft || victory_gpu::gpu_readonly_enabled()).then_some(protect)
+        ).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

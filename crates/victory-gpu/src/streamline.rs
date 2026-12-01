@@ -2032,7 +2032,7 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    fsr::shown_per_frame().unwrap_or_else(|| FG_PER.load(Relaxed).max(1))
+    FG_PER.load(Relaxed).max(1)
 }
 
 /// After our swap chain's Present: the frame's last marker, the next

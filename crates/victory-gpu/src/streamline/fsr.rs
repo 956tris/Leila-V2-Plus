@@ -22,6 +22,7 @@ use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -271,6 +272,8 @@ static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
+static GENERATED: AtomicU64 = AtomicU64::new(0);
+static GENERATION_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// What is kept from present to present: the contexts (boxed, for their
 /// addresses are handed out: the frame generation one to the swap chain's
@@ -287,6 +290,18 @@ struct Live {
     frame_id: u64,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
+    last_prepared: Option<Instant>,
+    base_presents: u64,
+    cadence: Option<PresentSample>,
+}
+
+struct PresentSample {
+    at: Instant,
+    base: u64,
+    callbacks: u64,
+    failed: u64,
+    queued: Option<u32>,
+    displayed: Option<u32>,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -388,9 +403,10 @@ pub(crate) fn live_swap_chain() -> bool {
     SWAP_CHAIN.load(Acquire)
 }
 
-/// Frames shown for each one rendered: 2 while frame generation runs.
-pub(crate) fn shown_per_frame() -> Option<u32> {
-    (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
+/// FSR was configured for the last render. A configuration does not tell
+/// us how many frames the display showed.
+pub(crate) fn active() -> bool {
+    SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)
 }
 
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
@@ -436,7 +452,16 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    *live() = Some(Live {
+        swap_chain_context: context,
+        swap_chain: swap_chain.as_raw(),
+        framegen: None,
+        frame_id: 0,
+        refused: None,
+        last_prepared: None,
+        base_presents: 0,
+        cadence: None,
+    });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -493,6 +518,8 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
         (ffx.destroy)(&mut *context, std::ptr::null());
     }
     live.refused = None;
+    live.last_prepared = None;
+    live.cadence = None;
     ON.store(false, Relaxed);
     true
 }
@@ -501,7 +528,67 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
     // SAFETY: `user` is the boxed frame generation context the configuration
     // named; `params` the swap chain's dispatch description.
-    unsafe { (ffx.dispatch)(user.cast(), params) }
+    let code = unsafe { (ffx.dispatch)(user.cast(), params) };
+    if code == OK {
+        GENERATED.fetch_add(1, Relaxed);
+    } else {
+        GENERATION_FAILED.fetch_add(1, Relaxed);
+    }
+    code
+}
+
+/// Counts accepted base presents independently of generation callbacks and
+/// reads the DXGI proxy's counters without waiting for any queued present.
+pub(crate) fn presented(swap_chain: &IDXGISwapChain3) {
+    if !live_swap_chain() {
+        return;
+    }
+    let mut state = live();
+    let Some(live) = state.as_mut().filter(|live| live.swap_chain == swap_chain.as_raw()) else { return };
+    live.base_presents += 1;
+    let now = Instant::now();
+    if live.cadence.as_ref().is_some_and(|before| now - before.at < Duration::from_secs(5)) {
+        return;
+    }
+    let mut stats = DXGI_FRAME_STATISTICS::default();
+    // SAFETY: the presenter owns this live chain and serializes its calls.
+    let (queued, displayed) = unsafe {
+        (
+            swap_chain.GetLastPresentCount().ok(),
+            swap_chain.GetFrameStatistics(&mut stats).ok().map(|()| stats.PresentCount),
+        )
+    };
+    let sample = PresentSample {
+        at: now,
+        base: live.base_presents,
+        callbacks: GENERATED.load(Relaxed),
+        failed: GENERATION_FAILED.load(Relaxed),
+        queued,
+        displayed,
+    };
+    if let Some(before) = live.cadence.replace(sample) {
+        let sample = live.cadence.as_ref().expect("sample just set");
+        let elapsed_s = (now - before.at).as_secs_f64();
+        let base_presents = sample.base - before.base;
+        let delta = |current: Option<u32>, old: Option<u32>| current?.checked_sub(old?);
+        tracing::info!(
+            elapsed_s = format_args!("{elapsed_s:.2}"),
+            base_presents,
+            base_fps = format_args!("{:.2}", base_presents as f64 / elapsed_s),
+            generation_callbacks = sample.callbacks - before.callbacks,
+            generation_failed = sample.failed - before.failed,
+            dxgi_queued_delta = ?delta(sample.queued, before.queued),
+            dxgi_reported_present_delta = ?delta(sample.displayed, before.displayed),
+            "FSR 3 presentation cadence"
+        );
+    }
+}
+
+fn prepare_timing(original_ms: f32, prior: Option<Duration>) -> (f32, bool) {
+    match prior {
+        Some(gap) if gap <= Duration::from_millis(250) => (gap.as_secs_f32() * 1_000.0, false),
+        _ => (original_ms, true),
+    }
 }
 
 /// Into `list` (the last list before our Present, on the same queue): with a
@@ -605,6 +692,9 @@ pub(crate) fn before_present(
     let mut prepared = false;
     if let Some(inputs) = &fresh {
         let camera = inputs.camera;
+        let now = Instant::now();
+        let (frame_time_delta, reset_history) =
+            prepare_timing(inputs.frame_ms, live.last_prepared.map(|before| now - before));
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
         let mut prepare = PrepareV2 {
@@ -615,8 +705,8 @@ pub(crate) fn before_present(
             render_size: camera.render.into(),
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
-            frame_time_delta: inputs.frame_ms,
-            reset: camera.reset,
+            frame_time_delta,
+            reset: camera.reset || reset_history,
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -634,6 +724,7 @@ pub(crate) fn before_present(
         let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
         if code == OK {
             prepared = true;
+            live.last_prepared = Some(now);
             once!(
                 info,
                 render = ?camera.render,
@@ -646,7 +737,7 @@ pub(crate) fn before_present(
                 fov = camera.fov_y,
                 jitter = ?camera.jitter,
                 mvec_scale = ?camera.motion_scale,
-                frame_ms = inputs.frame_ms,
+                frame_ms = frame_time_delta,
                 "FSR 3 frame generation: first frame prepared from depth and motion vectors"
             );
         } else {
@@ -689,6 +780,7 @@ pub(crate) fn before_present(
             once!(info, two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
         }
     } else {
+        live.last_prepared = None;
         PRESENTS_OFF.fetch_add(1, Relaxed);
     }
 }
@@ -855,6 +947,13 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_generation_times_follow_the_render_cadence_and_reset_after_a_gap() {
+        assert_eq!(prepare_timing(33.0, Some(Duration::from_millis(67))), (67.0, false));
+        assert_eq!(prepare_timing(33.0, Some(Duration::from_secs(2))), (33.0, true));
+        assert_eq!(prepare_timing(33.0, None), (33.0, true));
+    }
 
     #[test]
     fn layouts_match_the_headers() {
