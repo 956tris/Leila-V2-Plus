@@ -3317,6 +3317,7 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    vram_read: Option<vram_readback::Ready>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -3335,6 +3336,7 @@ struct Sent {
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
 struct Flight {
+    vram_read: Option<vram_readback::Ready>,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -4795,6 +4797,21 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod vram_readback;
+mod vram_ring;
+mod vram_upload;
+
+/// Experimental transfer path for existing DEFAULT-heap copies. Shared
+/// windows retain their backing here. The mode is fixed for the run.
+pub(crate) fn vram_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_VRAM_ONLY"))
+}
+
+pub(crate) fn capture_vram(target: &ID3D12Resource, offset: u64, at: usize, len: u64) {
+    let Some(host) = host() else { fail(format_args!("no host for VRAM-only upload")) };
+    vram_upload::capture(host, target, offset, at, len);
+}
 mod split_submit;
 pub(crate) use send::{goes_as_words, words_under};
 
@@ -4959,7 +4976,22 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
+enum VramBack<'a> {
+    Relay(vram_readback::Ready),
+    Here(&'a Host, &'a [Declared], &'a mut u64),
+}
+
+fn read_backs(list: Option<&HostList>, vram: Option<VramBack<'_>>) {
+    if let Some(vram) = vram {
+        let start = std::time::Instant::now();
+        let bytes = match vram {
+            VramBack::Relay(ready) => ready.land(),
+            VramBack::Here(host, declared, submitted) => vram_readback::land(host, declared, submitted),
+        };
+        COPY_BACK[0].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        COPY_BACK[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    let Some(list) = list else { return };
     // Title memory written in place: the card's writes are in, so they are
     // noted now (taken out first: noting reaches descriptor tables).
     let in_place = std::mem::take(&mut list.deferred().in_place_written);
@@ -5035,14 +5067,18 @@ fn hand_back(back: &[Declared]) {
             crate::copystat::compared(*from, to - from, written);
         }
         for (shadow, declared) in back {
-            shadow.copy_back_done(declared);
+            if !shadow.direct_back() {
+                shadow.copy_back_done(declared);
+            }
         }
         return;
     }
     for (shadow, declared) in back {
         if shadow.carded() {
-            // Done before (`Host::card_back`).
-            shadow.copy_back_done(declared);
+            // The direct path clears the declaration after its readback lands.
+            if !shadow.direct_back() {
+                shadow.copy_back_done(declared);
+            }
             continue;
         }
         // Each byte compared once: the world declares dozens of views
@@ -5386,11 +5422,14 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        if vram_only() {
+            declared.retain(|(shadow, _)| !shadow.direct_card());
+        }
         // (Of a copy with a declared range here, that says it.)
         let declared_ids: std::collections::HashSet<_> = declared.iter().map(|(shadow, _)| shadow.id()).collect();
         let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared_ids.contains(&l.0.id())).collect();
+            picked.looked.iter().filter(|l| !l.0.direct_card() && !declared_ids.contains(&l.0.id())).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -6174,7 +6213,9 @@ impl Host {
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        shadow.copy_back_done(ranges);
+                        if !shadow.direct_back() {
+                            shadow.copy_back_done(ranges);
+                        }
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -6192,8 +6233,11 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    if let Some(ready) = flight.vram_read.take() {
+                        read_backs(None, Some(VramBack::Relay(ready)));
+                    }
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        read_backs(Some(flight.lists[i].host()), None);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -6473,7 +6517,7 @@ impl Host {
             self.submit(&runs, parts, true, true)
         };
         let Some((mut submitted, sent)) = sent else {
-            // (Not reached: a submission sent ahead always comes back.)
+            // An oversized direct readback can make a submission synchronous.
             crate::list::recycle(lists, &order);
             return;
         };
@@ -6497,6 +6541,7 @@ impl Host {
                 lists,
                 order,
                 card: sent.card,
+                vram_read: sent.vram_read,
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
@@ -6556,6 +6601,7 @@ impl Host {
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
+                vram_read: sent.vram_read,
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
@@ -6695,8 +6741,11 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        if let Some(ready) = flight.vram_read.take() {
+                            read_backs(None, Some(VramBack::Relay(ready)));
+                        }
                         for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
+                            read_backs(Some(flight.lists[i].host()), None);
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -6785,7 +6834,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let mut publish = late && permit_split && split_submit::available();
+        let direct_mode = vram_only();
+        let mut late = late;
+        let mut publish = late && permit_split && !direct_mode && split_submit::available();
         if !publish {
             split_submit::drain();
         }
@@ -6816,7 +6867,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if late && !direct_mode { self.card_steps(runs) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -6997,8 +7048,7 @@ impl Host {
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
-        let flown = late && relay();
-        if flown && self.card_results_low() {
+        if late && relay() && self.card_results_low() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
@@ -7010,6 +7060,35 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        let mut readback_list = None;
+        let mut vram_ready = None;
+        let mut vram_now = Vec::new();
+        if direct_mode {
+            let picked_backs = if crate::picked::lands() { &picked.written[..] } else { &[] };
+            let direct: Vec<_> = crate::picked::with(
+                declared.iter().filter(|(shadow, _)| shadow.direct_back()).cloned().collect(),
+                &picked_backs.iter().filter(|(shadow, _, _)| shadow.direct_back()).cloned().collect::<Vec<_>>(),
+            );
+            if !direct.is_empty() {
+                let pending = if late {
+                    vram_readback::record(self, &direct).or_else(|| {
+                        self.settle(&mut submitted, WHY_SYNC);
+                        vram_readback::record(self, &direct)
+                    })
+                } else {
+                    None
+                };
+                if let Some((ready, commands)) = pending {
+                    vram_ready = Some(ready);
+                    readback_list = Some(commands);
+                } else {
+                    late = false;
+                    vram_now = direct;
+                }
+            }
+            vram_upload::flush(self);
+        }
+        let flown = late && relay();
         let card = self.card_before(&declared, &picked, flown, &mut publish);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -7048,6 +7127,7 @@ impl Host {
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             let sent = Sent {
                 number: this_submission,
+                vram_read: vram_ready,
                 card,
                 back: crate::picked::with(declared, &picked.written),
                 own,
@@ -7088,6 +7168,9 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            if let Some(ready) = &mut vram_ready {
+                ready.submitted(*submitted);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
@@ -7101,6 +7184,11 @@ impl Host {
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                // A separate execution lets the DEFAULT buffers decay
+                // to COMMON after the title lists before the readback reads.
+                if let Some(readback) = readback_list {
+                    self.queue.ExecuteCommandLists(&[Some(readback)]);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -7142,6 +7230,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                vram_read: vram_ready,
                 card,
                 back,
                 own,
@@ -7262,6 +7351,9 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
+        if !vram_now.is_empty() {
+            read_backs(None, Some(VramBack::Here(self, &vram_now, &mut submitted)));
+        }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
@@ -7284,7 +7376,7 @@ impl Host {
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
-            read_backs(list);
+            read_backs(Some(list), None);
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
