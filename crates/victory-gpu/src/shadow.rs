@@ -194,6 +194,101 @@ pub(crate) struct Shadow {
     /// write through it is noted written once the list has run
     /// ([`Shadow::gpu_writes`]).
     uma: bool,
+    /// With [`conflict_merge`]: the bytes last sent up to the card of this
+    /// mirrorless copy's pages that came up under shader writes
+    /// ([`Shadow::merge_direct`]).
+    refs: Mutex<ConflictRefs>,
+}
+
+// The conflict cache of mirrorless copies (`VICTORY_VRAM_ONLY=1`).
+//
+// A mirrorless copy keeps no CPU side, so when the title has written a page
+// that a submission still in the air may be writing with shaders, nothing
+// says which of the page's bytes are the title's: the refresh waited for the
+// card instead (`Shadow::stale_under_writes`). Measured in the opening
+// cutscene (2026-12-01, RX 6700 XT): 56-82 ms a frame of such waits, the
+// frame rate halved against copies with a CPU side, which compare with it
+// and send up only the title's changed words. Those CPU sides cost 1.7 GB of
+// shared memory for every copy; most pages never meet a shader write. So the
+// bytes last sent up are kept only for the pages that do: a page found stale
+// under writes with nothing kept waits once and is marked; its next upload
+// of the whole page keeps what it sends; from then on the page's title bytes
+// are compared with what was sent and only the changed words go up, through
+// the same upload ring, without a wait. What shaders wrote and the copy-back
+// put into title memory is put into the kept bytes too, under the same lock
+// (`vram_readback::put`), so it is never taken for the title's.
+// `VICTORY_VRAM_MERGE=0`: wait, as before; `VICTORY_VRAM_MERGE_MB` (256): the
+// most bytes kept for all copies.
+
+/// A mirrorless copy's kept pages, by page number (title address / [`PAGE`]).
+#[derive(Default)]
+pub(crate) struct ConflictRefs {
+    /// The bytes last sent up of the page's part inside the copy.
+    pages: std::collections::HashMap<usize, Box<[u8]>>,
+    /// Found stale under writes with nothing kept: the next upload of the
+    /// whole page keeps what it sends.
+    wanted: std::collections::HashSet<usize>,
+}
+
+impl Drop for ConflictRefs {
+    fn drop(&mut self) {
+        let bytes: u64 = self.pages.values().map(|page| page.len() as u64).sum();
+        CONFLICT[0].fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// The bytes kept now; since the last line: pages merged, runs sent up,
+/// their bytes, merges that still had to wait (a page with nothing kept).
+static CONFLICT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether mirrorless copies keep and compare conflict pages
+/// (`VICTORY_VRAM_MERGE`, on unless `0`).
+fn conflict_merge() -> bool {
+    crate::toggled!("VICTORY_VRAM_MERGE")
+}
+
+/// `VICTORY_VRAM_MERGE_MB` in bytes (256; 16 to 4,096).
+fn conflict_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_MERGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(256, |mb| mb.clamp(16, 4096)) << 20
+    })
+}
+
+/// For the census line: MB kept now; since the last call, pages merged,
+/// runs sent, MB sent, merges that waited.
+pub(crate) fn conflict_line() -> String {
+    let [kept, pages, runs, bytes, waited] = [
+        CONFLICT[0].load(Ordering::Relaxed),
+        CONFLICT[1].swap(0, Ordering::Relaxed),
+        CONFLICT[2].swap(0, Ordering::Relaxed),
+        CONFLICT[3].swap(0, Ordering::Relaxed),
+        CONFLICT[4].swap(0, Ordering::Relaxed),
+    ];
+    format!(
+        "conflict_kept_mb={:.1} conflict_pages_merged={pages} conflict_runs={runs} conflict_sent_mb={:.2} conflict_waits={waited}",
+        kept as f64 / (1u64 << 20) as f64,
+        bytes as f64 / (1u64 << 20) as f64,
+    )
+}
+
+/// Puts landed bytes (`data`, `len` of them, for title memory at `at`) into
+/// the kept pages of a mirrorless copy spanning `[start, end)`.
+pub(crate) fn fold_landed(refs: &mut ConflictRefs, start: usize, end: usize, at: usize, data: *const u8, len: usize) {
+    let (from, to) = (at.max(start), (at + len).min(end));
+    let mut here = from;
+    while here < to {
+        let page = here / PAGE;
+        let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        let stop = hi.min(to);
+        if let Some(kept) = refs.pages.get_mut(&page) {
+            // SAFETY: `data` holds `len` bytes for `[at, at + len)`, and
+            // `[here, stop)` lies inside it and inside the kept page.
+            let landed = unsafe { std::slice::from_raw_parts(data.add(here - at), stop - here) };
+            kept[here - lo..stop - lo].copy_from_slice(landed);
+        }
+        here = stop;
+    }
 }
 
 /// Based on crossducking/RAZDA4A-XEN 76b58130, vix0e0e/VIctory-LITE e66dcc25
@@ -4115,6 +4210,7 @@ impl Shadow {
             mapped: false,
             place: None,
             uma: false,
+            refs: Mutex::default(),
         }
     }
 
@@ -4724,6 +4820,9 @@ impl Shadow {
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         if self.direct_card() {
+            if conflict_merge() {
+                return self.merge_direct(address, len);
+            }
             return self.stale_under_writes(address, len);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5398,7 +5497,7 @@ impl Shadow {
             return 0;
         }
         if self.direct_card() {
-            crate::host::capture_vram(&self.buffer, (from - start) as u64, from, (to - from) as u64);
+            self.capture_direct(from, to);
             self.changed(from - start, to - start);
             return to - from;
         }
@@ -5428,6 +5527,169 @@ impl Shadow {
 
     pub(crate) fn direct_card(&self) -> bool {
         self.card.as_ref().is_some_and(|card| matches!(card.staging, CardCpu::Title))
+    }
+
+    /// Sends title memory `[from, to)` (inside the copy) up to this
+    /// mirrorless copy. A page with kept bytes ([`ConflictRefs`]), or wanted
+    /// and sent whole, goes through them: title bytes into the kept page,
+    /// then the kept page up, so what is kept is what was sent.
+    fn capture_direct(&self, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let up = |at: usize, source: usize, n: usize| {
+            crate::host::capture_vram(&self.buffer, (at - start) as u64, source, n as u64);
+        };
+        if !conflict_merge() {
+            up(from, from, to - from);
+            return;
+        }
+        let mut refs = self.refs.lock().unwrap_or_else(|e| e.into_inner());
+        if refs.pages.is_empty() && refs.wanted.is_empty() {
+            drop(refs);
+            up(from, from, to - from);
+            return;
+        }
+        // Title bytes not kept go up as one run from title memory.
+        let mut plain = from;
+        let mut at = from;
+        while at < to {
+            let page = at / PAGE;
+            let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            let stop = hi.min(to);
+            let make = !refs.pages.contains_key(&page)
+                && refs.wanted.contains(&page)
+                && at <= lo
+                && stop >= hi
+                && CONFLICT[0].load(Ordering::Relaxed) + (hi - lo) as u64 <= conflict_most();
+            if make {
+                refs.wanted.remove(&page);
+                CONFLICT[0].fetch_add((hi - lo) as u64, Ordering::Relaxed);
+                refs.pages.insert(page, vec![0u8; hi - lo].into_boxed_slice());
+            }
+            if let Some(kept) = refs.pages.get_mut(&page) {
+                if plain < at {
+                    up(plain, plain, at - plain);
+                }
+                let kept = &mut kept[at - lo..stop - lo];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(kept.as_mut_ptr(), at as *const u8, stop - at, false);
+                up(at, kept.as_ptr() as usize, stop - at);
+                plain = stop;
+            }
+            at = stop;
+        }
+        if plain < to {
+            up(plain, plain, to - plain);
+        }
+    }
+
+    /// [`Shadow::merge_under_writes`] for a mirrorless copy
+    /// ([`conflict_merge`]): of the ranges shaders of submissions in the air
+    /// may write, the pages the title wrote since they were last sent are
+    /// compared with the bytes kept for them, and only the changed words go
+    /// up; the page is then taken. Whether the caller must still settle the
+    /// flights: a stale page had nothing kept (it is marked, so its next
+    /// whole upload keeps it), or the journal could not say.
+    fn merge_direct(&self, address: usize, len: usize) -> bool {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return false;
+        }
+        let busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to)))
+            .collect();
+        if busy.is_empty() {
+            return false;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            self.trace_direct_stale("unwatched", from, to);
+            CONFLICT[4].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let base = start / PAGE;
+        let mut settle = false;
+        for (a, e) in joined(busy) {
+            // Asked before any title byte is read: a write after this has a
+            // later number and is the next refresh's.
+            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                self.trace_direct_stale("watch unavailable", a, e);
+                CONFLICT[4].fetch_add(1, Ordering::Relaxed);
+                return true;
+            };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                stale_pages_in(base, &copied, a, e, &written)
+            };
+            if stale.is_empty() {
+                continue;
+            }
+            let mut taken = Vec::with_capacity(stale.len());
+            {
+                let mut refs = self.refs.lock().unwrap_or_else(|e| e.into_inner());
+                for page in stale {
+                    let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let Some(kept) = refs.pages.get_mut(&page) else {
+                        refs.wanted.insert(page);
+                        settle = true;
+                        continue;
+                    };
+                    TITLE.with_borrow_mut(|title| {
+                        title.resize(hi - lo, 0);
+                        // (Pages that are not there read as zeros.)
+                        crate::host::copy_mapped(title.as_mut_ptr(), lo as *const u8, hi - lo, false);
+                        let runs = word_runs(lo, title, kept);
+                        for &(r, n) in &runs {
+                            kept[r..r + n].copy_from_slice(&title[r..r + n]);
+                            crate::host::capture_vram(&self.buffer, (lo - start + r) as u64, kept[r..].as_ptr() as usize, n as u64);
+                            CONFLICT[3].fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        CONFLICT[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    });
+                    CONFLICT[1].fetch_add(1, Ordering::Relaxed);
+                    taken.push(page);
+                }
+            }
+            if !taken.is_empty() {
+                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                for page in taken {
+                    if let Some(at) = copied.get_mut(page - base) {
+                        *at = now;
+                    }
+                }
+            }
+        }
+        if settle {
+            CONFLICT[4].fetch_add(1, Ordering::Relaxed);
+        }
+        settle
+    }
+
+    /// For the copy-back of a mirrorless copy (`crate::host::vram_readback`):
+    /// its kept pages, locked while landed bytes go into title memory and
+    /// into them ([`fold_landed`]); `None` if it keeps none.
+    pub(crate) fn landing_refs(&self) -> Option<std::sync::MutexGuard<'_, ConflictRefs>> {
+        if !self.direct_card() || !conflict_merge() {
+            return None;
+        }
+        let refs = self.refs.lock().unwrap_or_else(|e| e.into_inner());
+        (!refs.pages.is_empty()).then_some(refs)
+    }
+
+    /// The copy's title span (start, end).
+    pub(crate) fn span_bounds(&self) -> (usize, usize) {
+        (self.start as usize, (self.start + self.len) as usize)
     }
 
     pub(crate) fn direct_back(&self) -> bool {
@@ -5924,6 +6186,32 @@ impl Shadow {
                 self.ranged_any.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::{ConflictRefs, PAGE, fold_landed};
+
+    /// Landed bytes go into the kept pages they cover, at the copy's
+    /// offsets, and nowhere else; pages not kept are left alone.
+    #[test]
+    fn landed_bytes_go_into_the_kept_pages_they_cover() {
+        let start = 10 * PAGE + 0x100;
+        let end = start + 2 * PAGE;
+        let mut refs = ConflictRefs::default();
+        // Page 10 holds [start, 11 * PAGE); page 11 is not kept.
+        refs.pages.insert(10, vec![0u8; 11 * PAGE - start].into_boxed_slice());
+        let landed = vec![7u8; 0x300];
+        let at = 11 * PAGE - 0x200;
+        fold_landed(&mut refs, start, end, at, landed.as_ptr(), landed.len());
+        let kept = &refs.pages[&10];
+        let lo = at - start;
+        assert!(kept[..lo].iter().all(|&b| b == 0), "before the landing");
+        assert!(kept[lo..].iter().all(|&b| b == 7), "the landed part inside page 10");
+        assert!(!refs.pages.contains_key(&11), "page 11 was never kept");
+        // (The kept bytes' count is not the global one: drop them first.)
+        refs.pages.clear();
     }
 }
 

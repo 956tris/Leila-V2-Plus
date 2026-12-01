@@ -329,7 +329,7 @@ pub(crate) fn log() {
          command_lists_created={lists_made} title_psos_live={pipelines} \
          list_allocator_trims={trimmed_list} prelude_allocator_trims={trimmed_prelude} \
          windows_pages_copied={:.2} windows_slot_held={}/{:.2} windows_list_held={}/{:.2} \
-         windows_unsized={}/{:.2} window_grid_kib={}",
+         windows_unsized={}/{:.2} window_grid_kib={} {}",
         w[0] as f64 / MIB,
         w[1],
         w[2] as f64 / MIB,
@@ -338,6 +338,7 @@ pub(crate) fn log() {
         w[5],
         w[6] as f64 / MIB,
         w[7] >> 10,
+        crate::shadow::conflict_line(),
     );
 }
 

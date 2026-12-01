@@ -184,6 +184,11 @@ fn record_pieces(list: &Prelude, slot: &super::vram_ring::Slice, pieces: &[Piece
 fn put(shadow: Option<&crate::shadow::Shadow>, at: usize, data: *const u8, len: usize) {
     const BLOCK: usize = 64 << 10;
     const PAGE: usize = 4 << 10;
+    // The copy's kept conflict pages (`crate::shadow::ConflictRefs`), held
+    // from before the landed bytes go into title memory until they are in
+    // the kept pages too: a merge between the two would take the shaders'
+    // bytes in title memory for the title's and send them up over newer ones.
+    let mut kept = shadow.and_then(|s| s.landing_refs().map(|refs| (refs, s.span_bounds())));
     let mut alias_generation = None;
     let mut echoed = Vec::new();
     let mut ordinary: Vec<(usize, usize)> = Vec::new();
@@ -225,6 +230,10 @@ fn put(shadow: Option<&crate::shadow::Shadow>, at: usize, data: *const u8, len: 
         crate::watch::writing(from, to - from);
         write_mapped(from as *mut u8, data.wrapping_add(from - at), to - from);
     }
+    if let Some((refs, (start, end))) = kept.as_mut() {
+        crate::shadow::fold_landed(refs, *start, *end, at, data, len);
+    }
+    drop(kept);
     let pages: Vec<_> = (at / PAGE..(at + len).div_ceil(PAGE)).collect();
     let (generation, blocks) = crate::watch::landed_beside(&pages, &[(at, len)]);
     // Other copies and aliases still observe the write. The source copy
